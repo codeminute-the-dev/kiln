@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 (2026-10-14)
+
+- Kiln no longer closes the tray while you're changing the disc. It used to check an empty drive with xorriso every few seconds, and libburn closes an open tray when it takes the drive. Kiln now asks the kernel for the tray state first and only reads the disc once one is in and the tray is shut.
+- Popping a disc out with the drive's own button is noticed; before, Kiln kept showing the old disc.
+- Discs automounted by the desktop are unmounted when Kiln starts and whenever it checks the disc. While a disc was mounted, Kiln showed "No disc", or "No burner found" at startup.
+- A drive held by another program is reported as busy instead of empty.
+- Waiting for the next disc for another copy no longer closes the tray mid-swap.
+
 ## 0.2.0 (2026-10-14)
 
 ### Verification

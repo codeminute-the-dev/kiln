@@ -34,6 +34,12 @@
     <category>DiscBurning</category>
   </categories>
   <releases>
+    <release version="0.2.1" date="2026-10-14">
+      <description>
+        <p>Kiln no longer closes the tray while you change the disc, notices discs ejected
+        with the drive button, and unmounts automounted discs so they are recognised.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-10-14">
       <description>
         <p>Real read-back verification, BIN/CUE images, multisession discs, test burns,
