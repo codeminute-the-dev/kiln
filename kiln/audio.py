@@ -23,6 +23,8 @@ class Track:
     title: str = ""
     artist: str = ""
     duration: float = 0.0   # seconds
+    album: str = ""
+    album_artist: str = ""
 
     @property
     def sectors(self):
@@ -53,7 +55,44 @@ def probe(path, timeout=10):
     return Track(path=path,
                  title=title,
                  artist=_tag(tags, Gst.TAG_ARTIST),
-                 duration=info.get_duration() / Gst.SECOND)
+                 duration=info.get_duration() / Gst.SECOND,
+                 album=_tag(tags, Gst.TAG_ALBUM),
+                 album_artist=_tag(tags, Gst.TAG_ALBUM_ARTIST))
+
+
+def album_info(tracks):
+    """(album title, album artist) when the tracks agree, else blanks."""
+    albums = {t.album for t in tracks if t.album}
+    title = albums.pop() if len(albums) == 1 else ""
+    artists = {t.album_artist for t in tracks if t.album_artist}
+    if not artists:
+        artists = {t.artist for t in tracks if t.artist}
+    artist = artists.pop() if len(artists) == 1 else ""
+    return title, artist
+
+
+PLAYLIST_EXTENSIONS = (".m3u", ".m3u8")
+
+
+def read_playlist(path):
+    """Local file paths listed in an .m3u / .m3u8 playlist, in order."""
+    base = os.path.dirname(os.path.abspath(path))
+    paths = []
+    # .m3u8 is UTF-8 by definition; plain .m3u almost always is too nowadays
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip().lstrip("\ufeff")
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("file://"):
+                line = Gst.uri_get_location(line) or ""
+            elif "://" in line:
+                continue        # streams can't be burned
+            if line and not os.path.isabs(line):
+                line = os.path.join(base, line)
+            if line:
+                paths.append(os.path.normpath(line))
+    return paths
 
 
 def convert_to_cd_wav(src, dest, on_progress=None, is_cancelled=None):
@@ -91,6 +130,11 @@ def convert_to_cd_wav(src, dest, on_progress=None, is_cancelled=None):
         on_progress(1.0)
 
 
+def cdtext_lossy(text):
+    """True if CD-TEXT can't store text as typed (non ISO-8859-1 characters)."""
+    return any(ord(c) >= 256 for c in text or "")
+
+
 def _latin1(text):
     """CD-TEXT block 0 is ISO-8859-1; replace what cannot be represented."""
     text = " ".join((text or "").split())[:CDTEXT_FIELD_MAX]
@@ -111,7 +155,8 @@ def make_v07t_sheet(album_title, album_artist, tracks):
     ]
     for i, track in enumerate(tracks, 1):
         lines.append(f"Track {i:02d} Title      = {_latin1(track.title)}")
-        lines.append(f"Track {i:02d} Artist     = {_latin1(track.artist)}")
+        artist = track.artist.strip() or album_artist
+        lines.append(f"Track {i:02d} Artist     = {_latin1(artist)}")
     return ("\n".join(lines) + "\n").encode("latin-1")
 
 
