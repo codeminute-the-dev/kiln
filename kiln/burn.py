@@ -31,8 +31,10 @@ def audio_command(drive, wavs, sheet_path, speed=None, eject=True, gap_seconds=0
     argv.append("-audio")
     gap = int(round(gap_seconds * 75))
     for i, wav in enumerate(wavs):
-        if gap:
-            argv.append("sao_pregap=off" if i == 0 else f"sao_pregap={gap}")
+        if gap and i > 0:
+            # cdrskin 1.5.6 rejects "sao_pregap=off" despite its docs, and
+            # track 1 always gets the standard pre-gap anyway
+            argv.append(f"sao_pregap={gap}")
         argv.append(wav)
     if eject:
         argv.append("-eject")
@@ -77,11 +79,13 @@ def volume_label(text):
     return (label or "Data disc")[:32]
 
 
-def data_command(drive, items, label, speed=None, eject=True, append=False, dummy=False):
+def data_command(drive, items, label, speed=None, eject=True, append=False, dummy=False,
+                 leave_open=False):
     """ISO 9660 + Rock Ridge + Joliet with MD5 sums for every file.
 
     ISO level 3 lets single files be larger than 4 GiB. With append the new
-    files are added as a new session and the disc is left open for more.
+    files are added as a new session and the disc is left open for more;
+    leave_open does the same for a new disc.
     """
     argv = ["xorriso", "-report_about", "UPDATE", "-return_with", "FAILURE", "32"]
     if append:
@@ -97,7 +101,7 @@ def data_command(drive, items, label, speed=None, eject=True, append=False, dumm
     used = set()
     for item in items:
         argv += ["-map", item, iso_path_for(item, used)]
-    argv += ["-close", "off" if append else "on", "-commit"]
+    argv += ["-close", "off" if append or leave_open else "on", "-commit"]
     if eject:
         argv += ["-eject", "all"]
     return argv
@@ -105,8 +109,14 @@ def data_command(drive, items, label, speed=None, eject=True, append=False, dumm
 
 def check_md5_command(drive):
     """Reads every file back and compares it with the MD5 stored at burn time."""
+    # -md5 on has to come before -indev, or the checksums aren't loaded and
+    # xorriso happily reports success after checking nothing
     return ["xorriso", "-abort_on", "NEVER", "-return_with", "FAILURE", "32",
-            "-indev", drive, "-check_md5_r", "FAILURE", "/", "--"]
+            "-md5", "on", "-indev", drive, "-check_md5_r", "FAILURE", "/", "--"]
+
+
+MD5_MATCH = "checksums match"
+MD5_NONE = "Not a single file with MD5"
 
 
 def toc_command(drive):

@@ -67,6 +67,11 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("-blank", argv)
         self.assertEqual(argv[argv.index("-close") + 1], "off")
 
+    def test_data_leave_open(self):
+        argv = burn.data_command("/dev/sr0", ["/x"], "X", leave_open=True)
+        self.assertEqual(argv[argv.index("-close") + 1], "off")
+        self.assertIn("-outdev", argv)
+
     def test_dummy(self):
         self.assertIn("-dummy", burn.image_command("/dev/sr0", "a.iso", dummy=True))
         self.assertIn("-dummy", burn.audio_command("/dev/sr0", ["a"], None, dummy=True))
@@ -77,7 +82,7 @@ class CommandTests(unittest.TestCase):
     def test_audio_gaps(self):
         argv = burn.audio_command("/dev/sr0", ["a", "b", "c"], None, gap_seconds=2)
         tracks = argv[argv.index("-audio") + 1:]
-        self.assertEqual(tracks, ["sao_pregap=off", "a", "sao_pregap=150", "b",
+        self.assertEqual(tracks, ["a", "sao_pregap=150", "b",
                                   "sao_pregap=150", "c", "-eject"])
         argv = burn.audio_command("/dev/sr0", ["a", "b"], None, gap_seconds=0, eject=False)
         self.assertEqual(argv[argv.index("-audio") + 1:], ["a", "b"])
@@ -91,6 +96,15 @@ class CommandTests(unittest.TestCase):
         argv = burn.check_md5_command("/dev/sr0")
         self.assertEqual(argv[argv.index("-indev") + 1], "/dev/sr0")
         self.assertIn("-check_md5_r", argv)
+        # checksums are only loaded when -md5 on precedes -indev
+        self.assertLess(argv.index("-md5"), argv.index("-indev"))
+
+    def test_md5_result_needs_a_match(self):
+        jobs.check_md5_result("...\nFile contents and their MD5 checksums match.\n")
+        for out in ("Not a single file with MD5 checksum was found. (There is no MD5 "
+                    "checksum array loaded.)", ""):
+            with self.assertRaises(jobs.VerifyFailed):
+                jobs.check_md5_result(out)
 
 
 class CueTests(unittest.TestCase):
@@ -202,6 +216,15 @@ class ImageVerifyTests(unittest.TestCase):
             jobs.compare_with_disc("x", self.image, len(self.data), FakeRunner(),
                                    lambda *a: None, opener=self.disc(self.data[:1000]))
         self.assertIn("ends", str(e.exception))
+
+    def test_reads_stop_at_the_image_end(self):
+        # the disc is larger than the image; reading past it returned garbage
+        fd = os.open(self.image, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        buf = bytearray(jobs.READ_CHUNK)
+        size = 3 * jobs.READ_CHUNK + 100
+        got = jobs._read_at(fd, buf, 3 * jobs.READ_CHUNK, False, limit=size)
+        self.assertEqual(len(got), 2048)    # rounded up to a whole sector
 
     def test_pvd_size(self):
         pvd = bytearray(2048)
