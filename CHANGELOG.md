@@ -1,0 +1,51 @@
+# Changelog
+
+## 0.2.0 (2026-10-14)
+
+### Verification
+- Data discs are burned with an MD5 checksum for every file. Afterwards Kiln reads each file back and compares it with its checksum.
+- ISO images are compared byte for byte with the disc, reading straight from the drive past the page cache. A mismatch reports the exact offset.
+- Audio CDs are checked per track. Each track on the disc must have the length that was burned, not just the right number of tracks.
+- Fixed: audio verification read only the last 40 lines of the TOC, so discs with more than about 25 tracks could never verify.
+
+### New
+- BIN/CUE images (open the .cue, or the .bin if its .cue sits next to it).
+- Add to existing disc: append a new session to a multisession data disc.
+- Simulate: a test burn with the laser off, to check that the drive and disc cooperate.
+- Burn Another Copy after a successful burn. Audio is converted only once for all copies.
+- Try Again after a failed burn.
+- Save Disc as Image: copy a data disc to an .iso file, then burn it with one click.
+- Pause between tracks (0 to 4 seconds) for audio CDs, counted in the capacity bar.
+- M3U and M3U8 playlists can be dropped or opened on the Audio CD page.
+- Album title and album artist are filled in from the tags.
+- Drag tracks by their handle to reorder them.
+- A warning icon shows on titles and artists that CD-TEXT can't store exactly.
+- An empty track artist falls back to the album artist in CD-TEXT.
+
+### Interface
+- Preferences: default speed, eject when done, verify after burning (turning it off asks first) and the default track pause.
+- Burn options popover (eject, verify, simulate) in place of the single checkbox.
+- The burn dialog shows elapsed time and an estimate of the time left. The window title shows the progress.
+- Desktop notification when a job finishes while Kiln is in the background.
+- Closing the window during a burn asks first instead of killing the burn.
+- Failed burns explain common causes in plain words (drive busy, no permission, closed disc, buffer underrun, write error).
+- Main menu with About, Keyboard Shortcuts, Preferences and Open Log Folder.
+- Shortcuts: Ctrl+O add, Ctrl+B burn, Ctrl+E eject, F5 check the disc, Ctrl+, preferences, Ctrl+Q quit.
+- USB burners plugged in or removed while Kiln is open are picked up.
+- New app icon.
+
+### Reliability
+- Discs automounted by the desktop are unmounted before burning. This was a cause of unexplained non-zero exits from cdrskin and xorriso.
+- Files larger than 4 GiB work on data DVDs and BDs (ISO 9660 level 3).
+- Free space is checked before converting audio.
+- Converted audio left behind by a crash is cleaned up at startup.
+- The log is rotated at 1 MiB, and idle drive polling no longer logs the same probe every few seconds.
+
+### Packaging
+- `make install` / `make uninstall` (user or system wide, `DESTDIR` aware).
+- AppStream metainfo and scalable plus symbolic icons.
+- GitHub Actions runs the tests and validates the desktop and metainfo files.
+
+## 0.1.0 (2026-10-03)
+
+First version: audio CDs with CD-TEXT, data discs, ISO images, quick and full erase, verification by session and track count.
