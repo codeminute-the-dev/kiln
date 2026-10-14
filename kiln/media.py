@@ -5,6 +5,7 @@ drive. Nothing is cached: Brasero's habit of trusting a stale probe is what
 made it treat a closed disc as blank.
 """
 
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -34,7 +35,9 @@ class Media:
     appendable: bool = False
     closed: bool = False
     sessions: int = 0
+    tracks: int = 0
     free_sectors: int = 0
+    readable_sectors: int = 0
     write_speeds: list = field(default_factory=list)   # e.g. [10.0, 4.0], fastest first
     raw: str = ""
 
@@ -105,13 +108,19 @@ def parse_media(text):
             m = re.match(r"(\d+)\s+session", value)
             if m:
                 media.sessions = int(m.group(1))
+            m = re.search(r"(\d+)\s+tracks?\b", value)
+            if m:
+                media.tracks = int(m.group(1))
         elif key == "Media space":
             m = re.match(r"(\d+)s", value)
             if m:
                 media.free_sectors = int(m.group(1))
-        elif key == "Media blocks" and not media.free_sectors:
-            m = re.search(r"(\d+)\s+writable", value)
+        elif key == "Media blocks":
+            m = re.search(r"(\d+)\s+readable", value)
             if m:
+                media.readable_sectors = int(m.group(1))
+            m = re.search(r"(\d+)\s+writable", value)
+            if m and not media.free_sectors:
                 media.free_sectors = int(m.group(1))
         elif key.startswith("Write speed"):
             m = re.search(r"([\d.]+)x", value)
@@ -120,7 +129,7 @@ def parse_media(text):
 
     if not media.present:
         media.blank = media.appendable = media.closed = False
-        media.free_sectors = 0
+        media.free_sectors = media.readable_sectors = media.tracks = 0
     media.write_speeds = sorted(set(speeds), reverse=True)
     return media
 
@@ -129,11 +138,15 @@ def _xorriso(*args, timeout=60):
     result = subprocess.run(["xorriso", *args], capture_output=True, text=True,
                             errors="replace", timeout=timeout)
     out = result.stdout + result.stderr
-    from .process import log
-    status = [line for line in out.splitlines()
-              if line.startswith(("Media current", "Media status", "Media summary"))
-              or "FAILURE" in line or "SORRY" in line]
-    log(f"probe xorriso {' '.join(args)} -> exit {result.returncode}\n  " + "\n  ".join(status))
+    from .process import log_once
+    status = []
+    for line in out.splitlines():
+        if (line.startswith(("Media current", "Media status", "Media summary"))
+                or "FAILURE" in line or "SORRY" in line) and line not in status:
+            status.append(line)
+    # Idle polling repeats the same probe every few seconds; only log changes
+    log_once(("probe",) + args,
+             f"probe xorriso {' '.join(args)} -> exit {result.returncode}\n  " + "\n  ".join(status))
     return out
 
 
@@ -144,3 +157,24 @@ def list_drives():
 def probe(drive_path):
     return parse_media(_xorriso("-outdev", drive_path, "-toc",
                                 "-list_speeds", "-tell_media_space"))
+
+
+def mounts_of(drive_path, mounts_text=None):
+    """Mount points of the drive's device node, from /proc/mounts."""
+    if mounts_text is None:
+        try:
+            with open("/proc/mounts", encoding="utf-8") as f:
+                mounts_text = f.read()
+        except OSError:
+            return []
+    try:
+        real = os.path.realpath(drive_path)
+    except OSError:
+        real = drive_path
+    points = []
+    for line in mounts_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in (drive_path, real):
+            # /proc/mounts escapes spaces as \040
+            points.append(parts[1].replace("\\040", " "))
+    return points
