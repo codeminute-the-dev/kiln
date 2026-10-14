@@ -1,13 +1,18 @@
+import dataclasses
 import os
 import threading
+import time
 
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
-from . import audio, jobs, media  # noqa: E402
-from .process import Cancelled, CommandFailed, Runner  # noqa: E402
+from . import APP_ID, VERSION, audio, burn, jobs, media  # noqa: E402
+from .process import Cancelled, CommandFailed, Runner, log_path  # noqa: E402
+from .settings import Settings, pick_speed  # noqa: E402
+
+IMAGE_EXTENSIONS = (".iso", ".img", ".cue", ".bin")
 
 
 def run_in_thread(work, done):
@@ -28,6 +33,13 @@ def human_size(n):
         n /= 1024
 
 
+def format_clock(seconds):
+    seconds = int(max(seconds, 0))
+    if seconds >= 3600:
+        return f"{seconds // 3600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
 def icon_button(icon, tooltip, callback, *args):
     button = Gtk.Button(icon_name=icon, tooltip_text=tooltip, valign=Gtk.Align.CENTER)
     button.add_css_class("flat")
@@ -41,14 +53,26 @@ def files_from_drop(value):
     return []
 
 
+CDTEXT_WARNING = "CD-TEXT can only store Western European (Latin-1) characters; " \
+                 "the others will show as “_” on the disc."
+
+
 # ---------------------------------------------------------------- burn dialog
 
 
 class BurnDialog(Adw.Dialog):
-    def __init__(self, title, on_cancel):
-        super().__init__(title=title, content_width=440, can_close=False)
-        self._on_cancel = on_cancel
+    """Progress for one job; can run the job again (another copy, retry)."""
+
+    def __init__(self, title, on_closed=None, on_progress=None):
+        super().__init__(title=title, content_width=460, can_close=False)
+        self._on_cancel = None
+        self._on_closed = on_closed
+        self._on_progress = on_progress
+        self._again = None
         self._finished = False
+        self._started = 0.0
+        self._fraction_start = None
+        self._phase = ""
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                       margin_top=24, margin_bottom=24, margin_start=24, margin_end=24)
@@ -57,15 +81,25 @@ class BurnDialog(Adw.Dialog):
         self.bar = Gtk.ProgressBar(show_text=True)
         self.detail = Gtk.Label(xalign=0, wrap=True)
         self.detail.add_css_class("dim-label")
+        self.timing = Gtk.Label(xalign=0)
+        self.timing.add_css_class("dim-label")
+        self.timing.add_css_class("numeric")
+        self.explanation = Gtk.Label(xalign=0, wrap=True, visible=False)
 
         self.log = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.CHAR)
         scroller = Gtk.ScrolledWindow(child=self.log, min_content_height=160)
         self.log_expander = Gtk.Expander(label="Details", child=scroller, visible=False)
 
-        self.button = Gtk.Button(label="Cancel", halign=Gtk.Align.END)
+        buttons = Gtk.Box(spacing=12, halign=Gtk.Align.END)
+        self.again_button = Gtk.Button(visible=False)
+        self.again_button.connect("clicked", self._again_clicked)
+        self.button = Gtk.Button(label="Cancel")
         self.button.connect("clicked", self._clicked)
+        buttons.append(self.again_button)
+        buttons.append(self.button)
 
-        for w in (self.phase, self.bar, self.detail, self.log_expander, self.button):
+        for w in (self.phase, self.bar, self.detail, self.timing, self.explanation,
+                  self.log_expander, buttons):
             box.append(w)
 
         header = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
@@ -73,10 +107,37 @@ class BurnDialog(Adw.Dialog):
         view.add_top_bar(header)
         self.set_child(view)
         self._pulse_id = 0
+        self._clock_id = 0
+        self.connect("closed", self._closed)
+
+    def start(self, on_cancel):
+        """(Re)arm the dialog for a run of the job."""
+        self._on_cancel = on_cancel
+        self._finished = False
+        self._started = time.monotonic()
+        self._fraction_start = None
+        self.set_can_close(False)
+        self.phase.set_label("Starting")
+        self.bar.set_fraction(0)
+        self.bar.set_text("")
+        self.detail.set_label("")
+        self.timing.set_label("")
+        self.explanation.set_visible(False)
+        self.log_expander.set_visible(False)
+        self.again_button.set_visible(False)
+        self.button.set_label("Cancel")
+        self.button.set_sensitive(True)
+        self.button.remove_css_class("suggested-action")
+        if not self._clock_id:
+            self._clock_id = GLib.timeout_add_seconds(1, self._tick)
 
     def update(self, phase, fraction, detail):
         if self._finished:
             return
+        if phase != self._phase:
+            # ETA is per phase: converting and writing run at different rates
+            self._phase = phase
+            self._fraction_start = None
         self.phase.set_label(phase)
         if fraction is None:
             if not self._pulse_id:
@@ -86,7 +147,32 @@ class BurnDialog(Adw.Dialog):
             self._stop_pulse()
             self.bar.set_fraction(fraction)
             self.bar.set_text(f"{fraction * 100:.0f}%")
+            if self._fraction_start is None:
+                self._fraction_start = (time.monotonic(), fraction)
         self.detail.set_label(detail or "")
+        if self._on_progress:
+            self._on_progress(fraction)
+
+    def _eta(self):
+        if self._fraction_start is None or self._pulse_id:
+            return None
+        t0, f0 = self._fraction_start
+        f = self.bar.get_fraction()
+        elapsed = time.monotonic() - t0
+        if f - f0 < 0.05 or elapsed < 5:
+            return None
+        return elapsed * (1 - f) / (f - f0)
+
+    def _tick(self):
+        if self._finished:
+            self._clock_id = 0
+            return False
+        text = f"Elapsed {format_clock(time.monotonic() - self._started)}"
+        eta = self._eta()
+        if eta is not None:
+            text += f" · about {format_clock(eta)} left"
+        self.timing.set_label(text)
+        return True
 
     def _pulse(self):
         self.bar.pulse()
@@ -97,7 +183,8 @@ class BurnDialog(Adw.Dialog):
             GLib.source_remove(self._pulse_id)
             self._pulse_id = 0
 
-    def finish(self, ok, message, log_text=""):
+    def finish(self, ok, message, log_text="", explanation="", again=None):
+        """again is (label, callback) for a follow-up button, or None."""
         self._finished = True
         self._stop_pulse()
         self.phase.set_label("Done" if ok else "Failed")
@@ -105,12 +192,23 @@ class BurnDialog(Adw.Dialog):
             self.bar.set_fraction(1.0)
             self.bar.set_text("100%")
         self.detail.set_label(message)
+        self.timing.set_label(f"Took {format_clock(time.monotonic() - self._started)}")
+        if explanation:
+            self.explanation.set_label(explanation)
+            self.explanation.set_visible(True)
         if log_text:
             self.log.get_buffer().set_text(log_text)
             self.log_expander.set_visible(True)
+        self._again = again
+        if again:
+            self.again_button.set_label(again[0])
+            self.again_button.set_visible(True)
         self.button.set_label("Close")
+        self.button.set_sensitive(True)
         self.button.add_css_class("suggested-action")
         self.set_can_close(True)
+        if self._on_progress:
+            self._on_progress(None)
 
     def _clicked(self, _button):
         if self._finished:
@@ -119,6 +217,14 @@ class BurnDialog(Adw.Dialog):
             self.button.set_sensitive(False)
             self.button.set_label("Cancelling…")
             self._on_cancel()
+
+    def _again_clicked(self, _button):
+        if self._again:
+            self._again[1]()
+
+    def _closed(self, _dialog):
+        if self._on_closed:
+            self._on_closed()
 
 
 # ---------------------------------------------------------------- pages
@@ -145,7 +251,7 @@ class Page(Gtk.Box):
         self.capacity.set_size_request(160, -1)
         self.capacity_label = Gtk.Label()
         self.capacity_label.add_css_class("dim-label")
-        self.burn_button = Gtk.Button(label="Burn")
+        self.burn_button = Gtk.Button(label="Burn", tooltip_text="Burn (Ctrl+B)")
         self.burn_button.add_css_class("suggested-action")
         self.burn_button.connect("clicked", lambda _b: self.burn())
 
@@ -170,6 +276,9 @@ class Page(Gtk.Box):
     def add_paths(self, paths):
         pass
 
+    def choose(self, *_args):
+        pass
+
     def burn(self):
         pass
 
@@ -177,20 +286,36 @@ class Page(Gtk.Box):
 class TrackRow(Gtk.ListBoxRow):
     def __init__(self, page, track):
         super().__init__(activatable=False)
+        self.page = page
         self.track = track
-        box = Gtk.Box(spacing=8, margin_top=6, margin_bottom=6, margin_start=12, margin_end=6)
+        box = Gtk.Box(spacing=8, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
+
+        handle = Gtk.Image(icon_name="list-drag-handle-symbolic", tooltip_text="Drag to reorder")
+        handle.set_cursor(Gdk.Cursor.new_from_name("grab"))
+        drag = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+        drag.connect("prepare", self._drag_prepare)
+        drag.connect("drag-begin", self._drag_begin)
+        handle.add_controller(drag)
+
+        drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+        drop.connect("drop", self._drop)
+        self.add_controller(drop)
+
         self.number = Gtk.Label(width_chars=3, xalign=1)
         self.number.add_css_class("numeric")
         self.number.add_css_class("dim-label")
 
         self.title = Gtk.Entry(text=track.title, hexpand=True, placeholder_text="Title")
         self.artist = Gtk.Entry(text=track.artist, hexpand=True, placeholder_text="Artist")
-        self.title.connect("changed", lambda e: setattr(track, "title", e.get_text()))
-        self.artist.connect("changed", lambda e: setattr(track, "artist", e.get_text()))
+        self.title.connect("changed", self._changed, "title")
+        self.artist.connect("changed", self._changed, "artist")
+        for entry in (self.title, self.artist):
+            self._mark_lossy(entry)
 
         length = Gtk.Label(label=audio.format_duration(track.duration), width_chars=6, xalign=1)
         length.add_css_class("numeric")
 
+        box.append(handle)
         box.append(self.number)
         box.append(self.title)
         box.append(self.artist)
@@ -199,6 +324,28 @@ class TrackRow(Gtk.ListBoxRow):
         box.append(icon_button("go-down-symbolic", "Move down", page.move, self, 1))
         box.append(icon_button("user-trash-symbolic", "Remove", page.remove, self))
         self.set_child(box)
+
+    def _changed(self, entry, attr):
+        setattr(self.track, attr, entry.get_text())
+        self._mark_lossy(entry)
+
+    @staticmethod
+    def _mark_lossy(entry):
+        lossy = audio.cdtext_lossy(entry.get_text())
+        entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY,
+                                      "dialog-warning-symbolic" if lossy else None)
+        entry.set_icon_tooltip_text(Gtk.EntryIconPosition.SECONDARY,
+                                    CDTEXT_WARNING if lossy else None)
+
+    def _drag_prepare(self, _source, _x, _y):
+        return Gdk.ContentProvider.new_for_value(str(id(self)))
+
+    def _drag_begin(self, source, _drag):
+        source.set_icon(Gtk.WidgetPaintable.new(self), 0, 0)
+
+    def _drop(self, _target, value, _x, _y):
+        self.page.move_to(value, self)
+        return True
 
 
 class AudioPage(Page):
@@ -210,7 +357,8 @@ class AudioPage(Page):
         self.rows = []
 
         empty = Adw.StatusPage(icon_name="audio-x-generic-symbolic", title="Audio CD",
-                               description="Drop music files here, or add them below.")
+                               description="Drop music files or a playlist here, "
+                                           "or add them below.")
         add = Gtk.Button(label="Add Music…", halign=Gtk.Align.CENTER)
         add.add_css_class("pill")
         add.add_css_class("suggested-action")
@@ -223,11 +371,22 @@ class AudioPage(Page):
         album = Adw.PreferencesGroup(title="Disc")
         self.album_title = Adw.EntryRow(title="Album title")
         self.album_artist = Adw.EntryRow(title="Album artist")
-        album.add(self.album_title)
-        album.add(self.album_artist)
+        for row in (self.album_title, self.album_artist):
+            warning = Gtk.Image(icon_name="dialog-warning-symbolic", tooltip_text=CDTEXT_WARNING,
+                                visible=False)
+            row.add_suffix(warning)
+            row.connect("changed", lambda r, w=warning: w.set_visible(
+                audio.cdtext_lossy(r.get_text())))
+            album.add(row)
+        self.gap = Adw.SpinRow.new_with_range(0, 4, 1)
+        self.gap.set_title("Pause between tracks")
+        self.gap.set_subtitle("Seconds of silence before each track after the first")
+        self.gap.set_value(window.settings["gap_seconds"])
+        self.gap.connect("notify::value", lambda *_: self.update())
+        album.add(self.gap)
 
         tracks = Adw.PreferencesGroup(title="Tracks")
-        add_more = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add music")
+        add_more = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add music (Ctrl+O)")
         add_more.add_css_class("flat")
         add_more.connect("clicked", lambda _b: self.choose())
         tracks.set_header_suffix(add_more)
@@ -245,10 +404,16 @@ class AudioPage(Page):
     def tracks(self):
         return [r.track for r in self.rows]
 
-    def choose(self):
+    @property
+    def gap_seconds(self):
+        return self.gap.get_value()
+
+    def choose(self, *_args):
         dialog = Gtk.FileDialog(title="Add Music")
-        f = Gtk.FileFilter(name="Audio")
+        f = Gtk.FileFilter(name="Audio and playlists")
         f.add_mime_type("audio/*")
+        for ext in audio.PLAYLIST_EXTENSIONS:
+            f.add_suffix(ext[1:])
         filters = Gio.ListStore.new(Gtk.FileFilter)
         filters.append(f)
         dialog.set_filters(filters)
@@ -262,11 +427,19 @@ class AudioPage(Page):
         dialog.open_multiple(self.window, None, done)
 
     def add_paths(self, paths):
-        files = []
+        files, missing = [], 0
         for p in paths:
             if os.path.isdir(p):
                 files += sorted(os.path.join(p, n) for n in os.listdir(p)
                                 if os.path.isfile(os.path.join(p, n)))
+            elif p.lower().endswith(audio.PLAYLIST_EXTENSIONS):
+                try:
+                    listed = audio.read_playlist(p)
+                except OSError as e:
+                    self.window.toast(f"Couldn't read {os.path.basename(p)}: {e.strerror}")
+                    continue
+                missing += sum(1 for x in listed if not os.path.isfile(x))
+                files += [x for x in listed if os.path.isfile(x)]
             else:
                 files.append(p)
 
@@ -284,27 +457,40 @@ class AudioPage(Page):
                 self.window.toast(str(error))
                 return
             found, skipped = result
+            was_empty = not self.rows
             for track in found:
                 row = TrackRow(self, track)
                 self.rows.append(row)
                 self.list.append(row)
             if skipped:
                 self.window.toast(f"Skipped {len(skipped)} file(s) without audio")
-            if found and not self.album_title.get_text():
-                albums = {t.artist for t in found if t.artist}
-                if len(albums) == 1:
-                    self.album_artist.set_text(albums.pop())
+            if missing:
+                self.window.toast(f"{missing} file(s) in the playlist weren't found")
+            if found and was_empty:
+                title, artist = audio.album_info(found)
+                if title and not self.album_title.get_text():
+                    self.album_title.set_text(title)
+                if artist and not self.album_artist.get_text():
+                    self.album_artist.set_text(artist)
             self.update()
         run_in_thread(work, done)
 
+    def _reposition(self, row, j):
+        self.rows.remove(row)
+        self.rows.insert(j, row)
+        self.list.remove(row)
+        self.list.insert(row, j)
+        self.update()
+
     def move(self, row, delta):
-        i = self.rows.index(row)
-        j = i + delta
+        j = self.rows.index(row) + delta
         if 0 <= j < len(self.rows):
-            self.rows[i], self.rows[j] = self.rows[j], self.rows[i]
-            self.list.remove(row)
-            self.list.insert(row, j)
-            self.update()
+            self._reposition(row, j)
+
+    def move_to(self, dragged_id, target):
+        row = next((r for r in self.rows if str(id(r)) == dragged_id), None)
+        if row is not None and row is not target:
+            self._reposition(row, self.rows.index(target))
 
     def remove(self, row):
         self.rows.remove(row)
@@ -315,7 +501,7 @@ class AudioPage(Page):
         for i, row in enumerate(self.rows, 1):
             row.number.set_label(f"{i}")
         self.stack.set_visible_child_name("tracks" if self.rows else "empty")
-        seconds = sum(t.duration for t in self.tracks)
+        seconds = jobs.audio_seconds(self.tracks, self.gap_seconds)
         m = self.window.media
         total = audio.CD_MAX_SECONDS
         if m and m.present and m.is_cd and m.blank and m.free_sectors:
@@ -329,16 +515,17 @@ class AudioPage(Page):
 
     def burn(self):
         tracks = self.tracks
-        m = self.window.media
+        gap = self.gap_seconds
         try:
-            jobs.check_audio(m, tracks)
+            jobs.check_audio(self.window.media, tracks, gap)
         except jobs.PreflightError as e:
             self.window.error("Can't burn yet", str(e))
             return
-        title = self.album_title.get_text()
-        artist = self.album_artist.get_text()
-        self.window.start_job("Burning Audio CD", lambda d, s, e, r, rep:
-                              jobs.run_audio(d, tracks, title, artist, s, e, r, rep))
+        job = jobs.AudioJob(tracks, self.album_title.get_text(), self.album_artist.get_text())
+        self.window.start_job(
+            "Burning Audio CD",
+            lambda d, o, r, rep: job(d, dataclasses.replace(o, gap_seconds=gap), r, rep),
+            copies=True, cleanup=job.cleanup)
 
 
 class ItemRow(Adw.ActionRow):
@@ -380,10 +567,16 @@ class DataPage(Page):
         self.label = Adw.EntryRow(title="Disc name")
         self.label.set_text("Data disc")
         disc.add(self.label)
+        self.append_row = Adw.SwitchRow(
+            title="Add to existing disc",
+            subtitle="Keep what is on the disc and add these files as a new session. "
+                     "Files with the same name replace the old ones.")
+        self.append_row.connect("notify::active", lambda *_: self.update())
+        disc.add(self.append_row)
 
         files = Adw.PreferencesGroup(title="Contents")
         suffix = Gtk.Box(spacing=6)
-        suffix.append(icon_button("document-new-symbolic", "Add files", self.choose, False))
+        suffix.append(icon_button("document-new-symbolic", "Add files (Ctrl+O)", self.choose, False))
         suffix.append(icon_button("folder-new-symbolic", "Add folder", self.choose, True))
         files.set_header_suffix(suffix)
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
@@ -396,7 +589,11 @@ class DataPage(Page):
                              "items")
         self.update()
 
-    def choose(self, folders):
+    @property
+    def appending(self):
+        return self.append_row.get_sensitive() and self.append_row.get_active()
+
+    def choose(self, folders=False):
         dialog = Gtk.FileDialog(title="Add Folder" if folders else "Add Files")
 
         def done(d, result):
@@ -439,9 +636,10 @@ class DataPage(Page):
         return int(sum(r.size for r in self.rows) * 1.02) + 2 * 2**20
 
     def update(self):
+        m = self.window.media
+        self.append_row.set_sensitive(bool(m and m.present and m.appendable and not m.blank))
         self.stack.set_visible_child_name("items" if self.rows else "empty")
         used = self.used_bytes() if self.rows else 0
-        m = self.window.media
         total = m.free_bytes if m and m.present and m.free_sectors else 0
         text = human_size(used) + (f" of {human_size(total)}" if total else "")
         self.set_capacity(used, total or max(used, 1), text)
@@ -452,14 +650,17 @@ class DataPage(Page):
 
     def burn(self):
         items = [r.path for r in self.rows]
+        append = self.appending
         try:
-            jobs.check_writable(self.window.media, self.used_bytes())
+            jobs.check_writable(self.window.media, self.used_bytes(), append=append)
         except jobs.PreflightError as e:
             self.window.error("Can't burn yet", str(e))
             return
         label = self.label.get_text()
-        self.window.start_job("Burning Data Disc", lambda d, s, e, r, rep:
-                              jobs.run_data(d, items, label, s, e, r, rep))
+        self.window.start_job("Adding Session" if append else "Burning Data Disc",
+                              lambda d, o, r, rep:
+                              jobs.run_data(d, items, label, o, r, rep, append=append),
+                              copies=not append)
 
 
 class ImagePage(Page):
@@ -470,9 +671,10 @@ class ImagePage(Page):
         super().__init__(window)
         self.image = None
         self.size = 0
+        self.is_cue = False
 
         self.status = Adw.StatusPage(icon_name="media-optical-symbolic", title="Disc Image",
-                                     description="Burn an .iso image to a disc.")
+                                     description="Burn an .iso or BIN/CUE image to a disc.")
         choose = Gtk.Button(label="Choose Image…", halign=Gtk.Align.CENTER)
         choose.add_css_class("pill")
         choose.add_css_class("suggested-action")
@@ -481,11 +683,11 @@ class ImagePage(Page):
         self.stack.add_named(self.status, "main")
         self.update()
 
-    def choose(self):
+    def choose(self, *_args):
         dialog = Gtk.FileDialog(title="Choose Disc Image")
         f = Gtk.FileFilter(name="Disc images")
-        for pattern in ("*.iso", "*.ISO", "*.img"):
-            f.add_pattern(pattern)
+        for ext in IMAGE_EXTENSIONS:
+            f.add_suffix(ext[1:])
         filters = Gio.ListStore.new(Gtk.FileFilter)
         filters.append(f)
         dialog.set_filters(filters)
@@ -502,10 +704,29 @@ class ImagePage(Page):
         paths = [p for p in paths if os.path.isfile(p)]
         if not paths:
             return
-        self.image = paths[0]
-        self.size = os.path.getsize(self.image)
-        self.status.set_title(os.path.basename(self.image))
-        self.status.set_description(f"{human_size(self.size)}\n{os.path.dirname(self.image)}")
+        path = paths[0]
+        cue = burn.cue_for(path)
+        if path.lower().endswith(".bin") and not cue:
+            self.window.error("No cue sheet", f"{os.path.basename(path)} needs a .cue file "
+                              "with the same name next to it.")
+            return
+        if cue:
+            try:
+                files, tracks = burn.parse_cue(cue)
+            except (OSError, burn.CueError) as e:
+                self.window.error("Can't use this cue sheet", str(e))
+                return
+            self.size = sum(os.path.getsize(f) for f in files)
+            kinds = "audio" if all(t == "AUDIO" for t in tracks) else "data"
+            summary = f"BIN/CUE, {len(tracks)} {kinds} track{'s' if len(tracks) != 1 else ''}"
+            path = cue
+        else:
+            self.size = os.path.getsize(path)
+            summary = "ISO image"
+        self.image, self.is_cue = path, bool(cue)
+        self.status.set_title(GLib.markup_escape_text(os.path.basename(path)))
+        self.status.set_description(GLib.markup_escape_text(
+            f"{summary}, {human_size(self.size)}\n{os.path.dirname(path)}"))
         self.status.get_child().set_label("Choose Another…")
         self.update()
 
@@ -523,12 +744,87 @@ class ImagePage(Page):
     def burn(self):
         image = self.image
         try:
-            jobs.check_writable(self.window.media, self.size)
+            # raw 2352 byte CD sectors don't fit the 2048 byte capacity figure
+            needed = 0 if self.is_cue else self.size
+            jobs.check_writable(self.window.media, needed, need_cd=self.is_cue)
         except jobs.PreflightError as e:
             self.window.error("Can't burn yet", str(e))
             return
-        self.window.start_job("Burning Image", lambda d, s, e, r, rep:
-                              jobs.run_image(d, image, s, e, r, rep))
+        self.window.start_job("Burning Image", lambda d, o, r, rep:
+                              jobs.run_image(d, image, o, r, rep), copies=True)
+
+
+# ---------------------------------------------------------------- preferences
+
+
+SPEED_CHOICES = [("max", "Fastest"), ("min", "Slowest"), (4, "4x"), (8, "8x"),
+                 (10, "10x"), (16, "16x"), (24, "24x"), (48, "48x")]
+
+
+class PreferencesDialog(Adw.PreferencesDialog):
+    def __init__(self, window):
+        super().__init__(title="Preferences")
+        settings = window.settings
+        page = Adw.PreferencesPage()
+        group = Adw.PreferencesGroup(title="Burning")
+
+        speed = Adw.ComboRow(title="Default speed",
+                             subtitle="Slower speeds are kinder to older drives and discs",
+                             model=Gtk.StringList.new([label for _v, label in SPEED_CHOICES]))
+        values = [v for v, _label in SPEED_CHOICES]
+        speed.set_selected(values.index(settings["speed"])
+                           if settings["speed"] in values else 0)
+        speed.connect("notify::selected", lambda r, _p: self._set(
+            window, "speed", values[r.get_selected()]))
+        group.add(speed)
+
+        eject = Adw.SwitchRow(title="Eject when done", active=settings["eject"])
+        eject.connect("notify::active", lambda r, _p: self._set(window, "eject", r.get_active()))
+        group.add(eject)
+
+        verify = Adw.SwitchRow(title="Verify after burning",
+                               subtitle="Read the disc back to make sure the burn worked",
+                               active=settings["verify"])
+        verify.connect("notify::active", lambda r, _p: self._verify_changed(window, r))
+        group.add(verify)
+
+        audio_group = Adw.PreferencesGroup(title="Audio CDs")
+        gap = Adw.SpinRow.new_with_range(0, 4, 1)
+        gap.set_title("Default pause between tracks")
+        gap.set_subtitle("Seconds; 0 for gapless albums")
+        gap.set_value(settings["gap_seconds"])
+        gap.connect("notify::value", lambda r, _p: self._set(window, "gap_seconds",
+                                                             int(r.get_value())))
+        audio_group.add(gap)
+
+        page.add(group)
+        page.add(audio_group)
+        self.add(page)
+
+    @staticmethod
+    def _set(window, key, value):
+        window.settings[key] = value
+        window.apply_settings(key)
+
+    def _verify_changed(self, window, row):
+        if row.get_active():
+            self._set(window, "verify", True)
+            return
+        dialog = Adw.AlertDialog(
+            heading="Turn off verification?",
+            body="Kiln will no longer read discs back, so a burn that silently "
+                 "wrote nothing will be reported as a success.")
+        dialog.add_response("cancel", "Keep Verifying")
+        dialog.add_response("off", "Turn Off")
+        dialog.set_response_appearance("off", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def response(_d, r):
+            if r == "off":
+                self._set(window, "verify", False)
+            else:
+                row.set_active(True)
+        dialog.connect("response", response)
+        dialog.present(self)
 
 
 # ---------------------------------------------------------------- window
@@ -537,10 +833,14 @@ class ImagePage(Page):
 class KilnWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Kiln", default_width=900, default_height=680)
+        self.settings = Settings()
         self.drives = []
         self.media = None
         self.busy = False
         self._probing = False
+        self._loading_drives = False
+        self._runner = None
+        self._close_after_job = False
 
         self.toasts = Adw.ToastOverlay()
         view = Adw.ToolbarView()
@@ -548,6 +848,18 @@ class KilnWindow(Adw.ApplicationWindow):
         self.view_stack = Adw.ViewStack()
         header.set_title_widget(Adw.ViewSwitcher(stack=self.view_stack,
                                                  policy=Adw.ViewSwitcherPolicy.WIDE))
+        menu = Gio.Menu()
+        section = Gio.Menu()
+        section.append("Save Disc as Image…", "win.save-image")
+        section.append("Open Log Folder", "win.open-log")
+        menu.append_section(None, section)
+        section = Gio.Menu()
+        section.append("Preferences", "win.preferences")
+        section.append("Keyboard Shortcuts", "win.shortcuts")
+        section.append("About Kiln", "win.about")
+        menu.append_section(None, section)
+        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
+                                       tooltip_text="Main menu", primary=True))
         view.add_top_bar(header)
 
         # drive bar
@@ -563,25 +875,33 @@ class KilnWindow(Adw.ApplicationWindow):
 
         self.speed_list = Gtk.StringList.new(["Max speed"])
         self.speed_dropdown = Gtk.DropDown(model=self.speed_list, tooltip_text="Write speed")
-        self.eject_switch = Gtk.CheckButton(label="Eject when done", active=True)
+
+        options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                          margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
+        self.eject_switch = Gtk.CheckButton(label="Eject when done",
+                                            active=self.settings["eject"])
+        self.verify_switch = Gtk.CheckButton(label="Verify after burning",
+                                             active=self.settings["verify"])
+        self.simulate_switch = Gtk.CheckButton(label="Simulate (laser off, nothing is written)")
+        self.simulate_switch.connect("toggled", self._simulate_toggled)
+        for w in (self.eject_switch, self.verify_switch, self.simulate_switch):
+            options.append(w)
+        self.options_button = Gtk.MenuButton(label="Options", tooltip_text="Burn options",
+                                             popover=Gtk.Popover(child=options))
 
         erase_menu = Gio.Menu()
         erase_menu.append("Quick Erase", "win.erase-quick")
         erase_menu.append("Full Erase", "win.erase-full")
         self.erase_button = Gtk.MenuButton(label="Erase", menu_model=erase_menu,
                                            tooltip_text="Erase a rewritable disc")
-        for name, full in (("erase-quick", False), ("erase-full", True)):
-            action = Gio.SimpleAction.new(name, None)
-            action.connect("activate", lambda _a, _p, f=full: self.erase(f))
-            self.add_action(action)
 
         drive_bar.append(self.drive_dropdown)
         drive_bar.append(self.media_label)
         drive_bar.append(self.speed_dropdown)
-        drive_bar.append(self.eject_switch)
+        drive_bar.append(self.options_button)
         drive_bar.append(self.erase_button)
-        drive_bar.append(icon_button("view-refresh-symbolic", "Check disc again", self.probe))
-        drive_bar.append(icon_button("media-eject-symbolic", "Eject", self.eject))
+        drive_bar.append(icon_button("view-refresh-symbolic", "Check disc again (F5)", self.probe))
+        drive_bar.append(icon_button("media-eject-symbolic", "Eject (Ctrl+E)", self.eject))
         view.add_top_bar(drive_bar)
 
         self.pages = [AudioPage(self), DataPage(self), ImagePage(self)]
@@ -594,15 +914,43 @@ class KilnWindow(Adw.ApplicationWindow):
         self.toasts.set_child(view)
         self.set_content(self.toasts)
 
+        self._add_actions()
+        self.connect("close-request", self._close_request)
+
+        run_in_thread(jobs.clean_stale_workdirs, lambda *_: None)
         self.load_drives()
         GLib.timeout_add_seconds(4, self._poll)
 
+    def _add_actions(self):
+        actions = {
+            "erase-quick": lambda: self.erase(False),
+            "erase-full": lambda: self.erase(True),
+            "add": lambda: self.current_page.choose(),
+            "burn": lambda: self.current_page.burn_button.get_sensitive()
+            and self.current_page.burn(),
+            "eject": self.eject,
+            "refresh": self.probe,
+            "save-image": self.save_image,
+            "open-log": self.open_log,
+            "preferences": lambda: PreferencesDialog(self).present(self),
+            "shortcuts": self.show_shortcuts,
+            "about": self.show_about,
+        }
+        for name, callback in actions.items():
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda _a, _p, cb=callback: None if self.busy else cb())
+            self.add_action(action)
+
     def open_paths(self, paths):
         """Files opened from the file manager or command line."""
-        images = [p for p in paths if p.lower().endswith((".iso", ".img"))]
+        images = [p for p in paths if p.lower().endswith(IMAGE_EXTENSIONS)]
         page = self.pages[2] if images and len(images) == len(paths) else self.pages[0]
         self.view_stack.set_visible_child(page)
         page.add_paths(paths)
+
+    @property
+    def current_page(self):
+        return self.view_stack.get_visible_child()
 
     # ---- helpers
 
@@ -622,17 +970,44 @@ class KilnWindow(Adw.ApplicationWindow):
     @property
     def speed(self):
         i = self.speed_dropdown.get_selected()
-        if i <= 0 or not self.media:
+        if i <= 0 or not self.media or i > len(self.media.write_speeds):
             return None
         return self.media.write_speeds[i - 1]
+
+    def options(self):
+        return jobs.Options(speed=self.speed,
+                            eject=self.eject_switch.get_active(),
+                            verify=self.verify_switch.get_active(),
+                            dummy=self.simulate_switch.get_active(),
+                            gap_seconds=self.settings["gap_seconds"])
+
+    def _simulate_toggled(self, button):
+        self.options_button.set_label("Options (simulate)" if button.get_active() else "Options")
+
+    def apply_settings(self, key):
+        if key == "eject":
+            self.eject_switch.set_active(self.settings["eject"])
+        elif key == "verify":
+            self.verify_switch.set_active(self.settings["verify"])
+        elif key == "speed" and self.media:
+            self.speed_dropdown.set_selected(pick_speed(self.settings["speed"],
+                                                        self.media.write_speeds))
+        elif key == "gap_seconds":
+            self.pages[0].gap.set_value(self.settings["gap_seconds"])
 
     # ---- drive state
 
     def load_drives(self):
+        if self._loading_drives:
+            return
+        self._loading_drives = True
+
         def done(drives, error):
+            self._loading_drives = False
             self.drives = drives or []
             self.drive_list.splice(0, self.drive_list.get_n_items(),
                                    [d.name for d in self.drives])
+            self.drive_dropdown.set_visible(bool(self.drives))
             if not self.drives:
                 self.media_label.set_label("No burner found" if not error else str(error))
                 self.set_media(None)
@@ -657,8 +1032,14 @@ class KilnWindow(Adw.ApplicationWindow):
         run_in_thread(lambda: media.probe(drive), done)
 
     def _poll(self):
-        # Only poll an empty drive; probing a loaded one would spin it up
-        if not self.busy and self.drives and (self.media is None or not self.media.present):
+        if self.busy:
+            return True
+        if not self.drives:
+            self.load_drives()      # a USB burner may have been plugged in
+        elif self.drive and not os.path.exists(self.drive):
+            self.load_drives()      # ...or unplugged
+        elif self.media is None or not self.media.present:
+            # Only poll an empty drive; probing a loaded one would spin it up
             self.probe()
         return True
 
@@ -669,9 +1050,10 @@ class KilnWindow(Adw.ApplicationWindow):
             if m.product:
                 text += f" · {m.product.split(',')[-1].strip()}"
             self.media_label.set_label(text)
-        speeds = ["Max speed"] + [f"{s:g}x" for s in (m.write_speeds if m else [])]
-        self.speed_list.splice(0, self.speed_list.get_n_items(), speeds)
-        self.speed_dropdown.set_selected(0)
+        speeds = m.write_speeds if m else []
+        self.speed_list.splice(0, self.speed_list.get_n_items(),
+                               ["Max speed"] + [f"{s:g}x" for s in speeds])
+        self.speed_dropdown.set_selected(pick_speed(self.settings["speed"], speeds))
         can_erase = bool(m and m.present and m.rewritable)
         self.erase_button.set_sensitive(can_erase)
         if can_erase:
@@ -689,6 +1071,8 @@ class KilnWindow(Adw.ApplicationWindow):
             run_in_thread(lambda: jobs.eject(drive), lambda *_: self.set_media(media.Media()))
 
     def erase(self, full):
+        if not self.erase_button.get_sensitive():
+            return
         if self.media and self.media.blank:
             heading = "This disc is already blank"
             body = "Erase it anyway?"
@@ -704,20 +1088,115 @@ class KilnWindow(Adw.ApplicationWindow):
 
         def response(_d, r):
             if r == "erase":
-                self.start_job("Erasing Disc", lambda d, s, e, run, rep:
+                self.start_job("Erasing Disc", lambda d, _o, run, rep:
                                jobs.run_blank(d, full, run, rep))
         dialog.connect("response", response)
         dialog.present(self)
 
+    def save_image(self):
+        if not self.drive:
+            return
+        m = self.media
+        if not m or not m.present or m.blank:
+            self.error("No data disc", "Insert a disc with data on it first.")
+            return
+        dialog = Gtk.FileDialog(title="Save Disc as Image", initial_name="disc.iso")
+
+        def done(d, result):
+            try:
+                dest = d.save_finish(result).get_path()
+            except GLib.Error:
+                return
+
+            def burn_it():
+                self._job_dialog.close()
+                self.view_stack.set_visible_child(self.pages[2])
+                self.pages[2].add_paths([dest])
+
+            self.start_job("Saving Disc Image", lambda drv, _o, r, rep:
+                           jobs.save_disc_image(drv, dest, r, rep),
+                           follow_up=("Burn This Image…", burn_it))
+        dialog.save(self, None, done)
+
+    def open_log(self):
+        Gtk.FileLauncher.new(Gio.File.new_for_path(log_path())).open_containing_folder(
+            self, None, None)
+
+    def show_about(self):
+        about = Adw.AboutDialog(
+            application_name="Kiln", application_icon=APP_ID, version=VERSION,
+            developer_name="Codeminute", license_type=Gtk.License.GPL_3_0,
+            website="https://github.com/codeminute-the-dev/kiln",
+            issue_url="https://github.com/codeminute-the-dev/kiln/issues",
+            comments="Burns audio CDs, data discs and disc images, and reads every "
+                     "disc back to prove the burn worked.",
+            copyright="© 2026 Codeminute")
+        about.present(self)
+
+    def show_shortcuts(self):
+        rows = [("Add files", "Ctrl+O"), ("Burn", "Ctrl+B"), ("Eject", "Ctrl+E"),
+                ("Check disc again", "F5"), ("Preferences", "Ctrl+,"), ("Quit", "Ctrl+Q")]
+        group = Adw.PreferencesGroup()
+        for title, keys in rows:
+            row = Adw.ActionRow(title=title)
+            label = Gtk.Label(label=keys)
+            label.add_css_class("dim-label")
+            row.add_suffix(label)
+            group.add(row)
+        page = Adw.PreferencesPage()
+        page.add(group)
+        dialog = Adw.Dialog(title="Keyboard Shortcuts", content_width=360)
+        view = Adw.ToolbarView(content=page)
+        view.add_top_bar(Adw.HeaderBar())
+        dialog.set_child(view)
+        dialog.present(self)
+
+    # ---- closing
+
+    def _close_request(self, _window):
+        if not self.busy:
+            return False
+        dialog = Adw.AlertDialog(
+            heading="A burn is running",
+            body="Closing Kiln now will cancel it, and a partly written disc may need erasing.")
+        dialog.add_response("keep", "Keep Burning")
+        dialog.add_response("cancel", "Cancel and Close")
+        dialog.set_response_appearance("cancel", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def response(_d, r):
+            if r == "cancel" and self.busy and self._runner:
+                self._close_after_job = True
+                self._runner.cancel()
+        dialog.connect("response", response)
+        dialog.present(self)
+        return True
+
     # ---- jobs
 
-    def start_job(self, title, job):
+    def start_job(self, title, job, copies=False, cleanup=None, follow_up=None):
+        """Run job(drive, options, runner, report) with a progress dialog.
+
+        copies offers "Burn Another Copy" after success and "Try Again" after
+        a failure; follow_up is an extra (label, callback) for success.
+        """
+        if not self.drive or self.busy:
+            return
+        dialog = BurnDialog(title, on_closed=cleanup, on_progress=self._show_progress)
+        self._job_dialog = dialog
+        dialog.present(self)
+        self._run_job(dialog, title, job, copies, follow_up, next_copy=False)
+
+    def _show_progress(self, fraction):
+        self.set_title("Kiln" if fraction is None else f"{fraction * 100:.0f}% · Kiln")
+
+    def _run_job(self, dialog, title, job, copies, follow_up, next_copy):
         drive = self.drive
         if not drive or self.busy:
             return
-        speed, eject_after = self.speed, self.eject_switch.get_active()
+        opts = self.options()
         runner = Runner()
-        dialog = BurnDialog(title, runner.cancel)
+        self._runner = runner
+        dialog.start(runner.cancel)
         self.busy = True
         app = self.get_application()
         cookie = app.inhibit(self, Gtk.ApplicationInhibitFlags.SUSPEND |
@@ -726,18 +1205,49 @@ class KilnWindow(Adw.ApplicationWindow):
         def report(phase, fraction, detail):
             GLib.idle_add(dialog.update, phase, fraction, detail)
 
+        def work():
+            if next_copy:
+                jobs.eject(drive)
+                jobs.wait_for_writable_disc(drive, runner, report)
+            return job(drive, opts, runner, report)
+
+        def again():
+            self._run_job(dialog, title, job, copies, follow_up, next_copy=True)
+
+        def retry():
+            self._run_job(dialog, title, job, copies, follow_up, next_copy=False)
+
         def done(message, error):
             app.uninhibit(cookie)
             self.busy = False
-            if error is None:
-                dialog.finish(True, message)
+            self._runner = None
+            ok = error is None
+            if ok:
+                more = follow_up or (("Burn Another Copy", again) if copies else None)
+                dialog.finish(True, message, again=more)
             elif isinstance(error, Cancelled):
                 dialog.finish(False, "Cancelled. A partly written disc may need erasing.")
             elif isinstance(error, CommandFailed):
-                dialog.finish(False, f"The burn failed ({error}).", error.tail)
+                dialog.finish(False, f"The burn failed ({error}).", error.tail,
+                              explanation=error.explanation,
+                              again=("Try Again", retry) if copies else None)
             else:
-                dialog.finish(False, str(error))
+                dialog.finish(False, str(error),
+                              again=("Try Again", retry) if copies and not isinstance(
+                                  error, jobs.PreflightError) else None)
+            if not isinstance(error, Cancelled):
+                self._notify(title, ok, message if ok else str(error))
+            if self._close_after_job:
+                dialog.close()
+                self.close()
+                return
             self.probe()
 
-        dialog.present(self)
-        run_in_thread(lambda: job(drive, speed, eject_after, runner, report), done)
+        run_in_thread(work, done)
+
+    def _notify(self, title, ok, text):
+        if self.is_active():
+            return
+        note = Gio.Notification.new(f"{title}: done" if ok else f"{title}: failed")
+        note.set_body(text)
+        self.get_application().send_notification("job", note)
