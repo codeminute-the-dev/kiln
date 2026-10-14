@@ -2,7 +2,7 @@
 
 A small GTK4 disc burner for Linux. Burns audio CDs (with CD-TEXT), data discs and ISO images, and checks the disc afterwards so a burn that silently wrote nothing gets reported as a failure instead of a success.
 
-> **Status: beta.** Audio CDs, data discs, images and erasing have all worked end to end on real hardware. See the [changelog](CHANGELOG.md) for what is new in 0.2.0.
+> **Status: beta.** Erasing, audio CDs (with CD-TEXT and track gaps), data discs, ISO images and saving a disc as an image have all been tested end to end, with verification, on an Optiarc AD-5240S. BIN/CUE burning is not hardware tested yet, and adding a session doesn't work with that drive (Kiln detects and reports it). See the [changelog](CHANGELOG.md) for what is new in 0.2.0.
 
 ## Why
 
@@ -19,7 +19,7 @@ Kiln is built around two rules that come from that:
 ## Features
 
 - **Audio CD**: drop in any format GStreamer can decode (FLAC, MP3, Ogg, WAV, ...) or an M3U playlist. Album, titles and artists are read from tags and written as CD-TEXT, with a warning on characters CD-TEXT can't store. Tracks can be renamed, dragged into order and removed, with an optional pause between them. A capacity bar shows minutes used against the real disc.
-- **Data disc**: files and folders, ISO 9660 with Rock Ridge and Joliet, custom disc name, files over 4 GiB. Optionally add a new session to a disc that already has data.
+- **Data disc**: files and folders, ISO 9660 with Rock Ridge and Joliet, custom disc name, files over 4 GiB. Optionally leave the disc open and add more sessions later (drive support varies).
 - **Disc image**: burn `.iso`, `.img` and BIN/CUE images.
 - **Save disc as image**: copy a data disc to an `.iso`, then burn it again.
 - **Erase**: quick or full, only offered for rewritable discs.

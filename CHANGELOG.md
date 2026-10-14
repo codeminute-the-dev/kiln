@@ -7,10 +7,12 @@
 - ISO images are compared byte for byte with the disc, reading straight from the drive past the page cache. A mismatch reports the exact offset.
 - Audio CDs are checked per track. Each track on the disc must have the length that was burned, not just the right number of tracks.
 - Fixed: audio verification read only the last 40 lines of the TOC, so discs with more than about 25 tracks could never verify.
+- Image verification reads only the written area. The kernel reports the size of the whole disc, and on the Optiarc AD-5240S a read spanning into unwritten sectors returned garbage instead of an error.
 
 ### New
 - BIN/CUE images (open the .cue, or the .bin if its .cue sits next to it).
-- Add to existing disc: append a new session to a multisession data disc.
+- Leave disc open: burn a data disc that can take more sessions later.
+- Add to existing disc: append a new session to an open data disc. Verification checks the session really appears in the disc's table of contents. The Optiarc AD-5240S with Princo CD-RWs silently fails to record a second session (plain cdrskin does the same), and Kiln reports this instead of claiming success.
 - Simulate: a test burn with the laser off, to check that the drive and disc cooperate.
 - Burn Another Copy after a successful burn. Audio is converted only once for all copies.
 - Try Again after a failed burn.
@@ -32,9 +34,14 @@
 - Main menu with About, Keyboard Shortcuts, Preferences and Open Log Folder.
 - Shortcuts: Ctrl+O add, Ctrl+B burn, Ctrl+E eject, F5 check the disc, Ctrl+, preferences, Ctrl+Q quit.
 - USB burners plugged in or removed while Kiln is open are picked up.
+- Files opened from the file manager or command line go to the matching page: audio and playlists to Audio CD, images to Disc Image, everything else to Data Disc.
 - New app icon.
 
 ### Reliability
+- Fixed the alpha bug where erasing, or burning to a used CD-RW, failed with a non-zero exit. Right after erasing, some drives keep reporting the disc as closed for about 25 seconds, so the burn tools refused to write to it and Kiln's erase check failed. Kiln now erases as its own step and waits until the drive reports a blank disc.
+- Fixed: `-md5 on` must come before `-indev`, or xorriso loads no checksums and reports success after checking nothing. Verification now requires an explicit match.
+- Simulated burns refuse to erase a disc that has data on it.
+- cdrskin rejects `sao_pregap=off` despite its documentation; it is no longer passed for the first track.
 - Discs automounted by the desktop are unmounted before burning. This was a cause of unexplained non-zero exits from cdrskin and xorriso.
 - Files larger than 4 GiB work on data DVDs and BDs (ISO 9660 level 3).
 - Free space is checked before converting audio.
