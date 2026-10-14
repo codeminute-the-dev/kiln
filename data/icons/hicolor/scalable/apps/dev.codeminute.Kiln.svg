@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <radialGradient id="disc" cx="64" cy="70" r="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f6f5f4"/>
+      <stop offset="0.55" stop-color="#c0bfbc"/>
+      <stop offset="0.8" stop-color="#deddda"/>
+      <stop offset="1" stop-color="#9a9996"/>
+    </radialGradient>
+    <linearGradient id="sheen" x1="20" y1="30" x2="108" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#99c1f1" stop-opacity="0.55"/>
+      <stop offset="0.35" stop-color="#f9f06b" stop-opacity="0.35"/>
+      <stop offset="0.6" stop-color="#f66151" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#dc8add" stop-opacity="0.45"/>
+    </linearGradient>
+    <linearGradient id="flame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f9f06b"/>
+      <stop offset="0.45" stop-color="#ffa348"/>
+      <stop offset="1" stop-color="#e01b24"/>
+    </linearGradient>
+    <linearGradient id="core" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#f9f06b"/>
+    </linearGradient>
+  </defs>
+  <circle cx="64" cy="72" r="50" fill="#5e5c64" opacity="0.25"/>
+  <circle cx="64" cy="70" r="50" fill="url(#disc)"/>
+  <circle cx="64" cy="70" r="50" fill="url(#sheen)"/>
+  <circle cx="64" cy="70" r="50" fill="none" stroke="#77767b" stroke-width="2"/>
+  <circle cx="64" cy="70" r="17" fill="#deddda" stroke="#77767b" stroke-width="2"/>
+  <circle cx="64" cy="70" r="7" fill="#3d3846"/>
+  <path d="M64 8 C76 22 88 30 86 48 C85 60 76 68 64 68 C52 68 43 60 42 48 C41 38 48 32 52 24 C54 32 58 36 61 36 C59 26 60 17 64 8 Z"
+        fill="url(#flame)" stroke="#a51d2d" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M64 34 C70 42 76 47 75 55 C74 62 70 65 64 65 C58 65 54 62 53 56 C52 50 57 47 60 42 C61 46 63 47 64 47 C63 43 63 39 64 34 Z"
+        fill="url(#core)"/>
+</svg>

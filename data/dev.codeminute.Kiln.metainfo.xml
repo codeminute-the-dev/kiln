@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.codeminute.Kiln</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Kiln</name>
+  <summary>Burn CDs and DVDs, and prove they worked</summary>
+  <developer id="dev.codeminute">
+    <name>Codeminute</name>
+  </developer>
+  <description>
+    <p>
+      Kiln burns audio CDs with CD-TEXT, data discs and disc images. After every burn it
+      reads the disc back before ejecting it, so a burn that silently wrote nothing is
+      reported as a failure instead of a success.
+    </p>
+    <ul>
+      <li>Audio CDs from any format GStreamer can play, with titles and artists as CD-TEXT</li>
+      <li>Data discs with checksums for every file, read back and compared after burning</li>
+      <li>ISO and BIN/CUE images, compared byte for byte with the disc</li>
+      <li>Multisession data discs, simulated test burns and multiple copies</li>
+      <li>Save a data disc as an ISO image</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">dev.codeminute.Kiln.desktop</launchable>
+  <url type="homepage">https://github.com/codeminute-the-dev/kiln</url>
+  <url type="bugtracker">https://github.com/codeminute-the-dev/kiln/issues</url>
+  <content_rating type="oars-1.1"/>
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+  <categories>
+    <category>AudioVideo</category>
+    <category>DiscBurning</category>
+  </categories>
+  <releases>
+    <release version="0.2.0" date="2026-10-14">
+      <description>
+        <p>Real read-back verification, BIN/CUE images, multisession discs, test burns,
+        multiple copies, saving discs as images, preferences and many reliability fixes.</p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-10-03">
+      <description>
+        <p>First version: audio CDs with CD-TEXT, data discs, ISO images and erasing.</p>
+      </description>
+    </release>
+  </releases>
+</component>
