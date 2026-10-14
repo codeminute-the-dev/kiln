@@ -38,6 +38,7 @@ class Media:
     tracks: int = 0
     free_sectors: int = 0
     readable_sectors: int = 0
+    busy: bool = False          # another program holds the drive
     write_speeds: list = field(default_factory=list)   # e.g. [10.0, 4.0], fastest first
     raw: str = ""
 
@@ -58,6 +59,8 @@ class Media:
         return self.present and (self.blank or self.appendable)
 
     def describe(self):
+        if self.busy and not self.present:
+            return "Drive is busy (another program is using it)"
         if not self.present:
             return "No disc"
         if self.blank:
@@ -86,6 +89,7 @@ def parse_devices(text):
 
 def parse_media(text):
     media = Media(raw=text)
+    media.busy = "busy device" in text or "Device or resource busy" in text
     speeds = []
     for line in text.splitlines():
         key, sep, value = line.partition(":")
@@ -150,8 +154,57 @@ def _xorriso(*args, timeout=60):
     return out
 
 
+# CDROM_DRIVE_STATUS from <linux/cdrom.h> and its answers
+_CDROM_DRIVE_STATUS = 0x5326
+_CDSL_CURRENT = 0x7fffffff
+TRAY_STATES = {1: "empty", 2: "open", 3: "not ready", 4: "disc"}
+
+
+def tray_status(drive_path):
+    """"open", "empty", "not ready" or "disc", or None if unknown.
+
+    Asks the kernel instead of libburn: grabbing the drive with xorriso
+    closes an open tray, which made idle polling pull the tray shut while
+    someone was trying to change the disc. O_NONBLOCK keeps the open itself
+    from closing it too.
+    """
+    import fcntl
+    try:
+        fd = os.open(drive_path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        return TRAY_STATES.get(fcntl.ioctl(fd, _CDROM_DRIVE_STATUS, _CDSL_CURRENT))
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def sysfs_drives(root="/sys/block"):
+    """Optical drives known to the kernel, whether or not libburn can open
+    them. xorriso -devices skips a drive whose disc is mounted."""
+    drives = []
+    try:
+        names = sorted(n for n in os.listdir(root) if n.startswith("sr"))
+    except OSError:
+        return drives
+    for name in names:
+        def attr(a):
+            try:
+                with open(os.path.join(root, name, "device", a), encoding="utf-8") as f:
+                    return f.read().strip()
+            except OSError:
+                return ""
+        drives.append(Drive(f"/dev/{name}", attr("vendor"), attr("model")))
+    return drives
+
+
 def list_drives():
-    return parse_devices(_xorriso("-devices"))
+    drives = parse_devices(_xorriso("-devices"))
+    seen = {os.path.realpath(d.path) for d in drives}
+    drives += [d for d in sysfs_drives() if os.path.realpath(d.path) not in seen]
+    return drives
 
 
 def probe(drive_path):

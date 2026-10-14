@@ -128,9 +128,14 @@ def wait_for_writable_disc(drive, runner, report):
     """After ejecting for another copy: wait until a writable disc is in."""
     report("Insert a disc", None, "Insert a blank or rewritable disc for the next copy")
     while True:
-        m = media.probe(drive)
-        if m.present and (m.writable or m.rewritable):
-            return m
+        # probing with xorriso would close the tray while the disc is swapped
+        if media.tray_status(drive) in (None, "disc"):
+            m = media.probe(drive)
+            if m.present and (m.writable or m.rewritable):
+                return m
+            if m.present:
+                report("Insert a disc", None, f"This {m.kind} can't be written; "
+                       "insert a blank or rewritable disc")
         _sleep(SETTLE_INTERVAL, runner)
 
 

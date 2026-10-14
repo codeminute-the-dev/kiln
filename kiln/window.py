@@ -847,6 +847,8 @@ class KilnWindow(Adw.ApplicationWindow):
         self.busy = False
         self._probing = False
         self._loading_drives = False
+        self._tray = None
+        self._unmounted_at_start = False
         self._runner = None
         self._close_after_job = False
 
@@ -1032,23 +1034,73 @@ class KilnWindow(Adw.ApplicationWindow):
                 self.set_media(None)
             else:
                 self.probe()
-        run_in_thread(media.list_drives, done)
+        def work():
+            # libburn can't open a drive whose disc the desktop automounted
+            # (and spends ~12 s retrying), so release burners first
+            for d in media.sysfs_drives():
+                if media.mounts_of(d.path):
+                    try:
+                        jobs.release_drive(d.path)
+                        self._unmounted_at_start = True
+                    except jobs.PreflightError:
+                        pass
+            return media.list_drives()
+        run_in_thread(work, done)
 
-    def probe(self):
+    def probe(self, quiet=False):
+        """Read the disc, unless the tray is open or empty.
+
+        quiet is for idle polling: no "Checking disc" label, and a disc that
+        is already known isn't read again (that would spin it up).
+        """
         drive = self.drive
         if not drive or self.busy or self._probing:
             return
         self._probing = True
-        self.media_label.set_label("Checking disc…")
+        if not quiet:
+            self.media_label.set_label("Checking disc…")
+        known = self.media is not None and self.media.present
 
-        def done(m, error):
+        def work():
+            tray = media.tray_status(drive)
+            if quiet and known and tray == "disc":
+                return tray, None   # same disc still in
+            if tray in ("open", "empty", "not ready"):
+                return tray, media.Media()     # xorriso would close the tray
+            # The desktop automounts inserted discs, and libburn can't use a
+            # drive with a mounted disc, so the probe would see no disc.
+            unmounted = media.mounts_of(drive)
+            if unmounted:
+                try:
+                    jobs.release_drive(drive)
+                except jobs.PreflightError:
+                    pass        # the probe then reports the drive as busy
+            m = media.probe(drive)
+            m.unmounted = unmounted if not media.mounts_of(drive) else []
+            return tray, m
+
+        def done(result, error):
             self._probing = False
             if error:
                 self.media_label.set_label(f"Couldn't read the drive: {error}")
                 self.set_media(None)
-            else:
-                self.set_media(m)
-        run_in_thread(lambda: media.probe(drive), done)
+                return
+            tray, m = result
+            if m is None:
+                return
+            if quiet and tray == self._tray and not m.present and not m.busy \
+                    and self.media is not None and not self.media.present:
+                return      # still no disc; leave the label alone
+            self._tray = tray
+            self.set_media(m)
+            if tray == "open":
+                self.media_label.set_label("Tray is open")
+            elif tray == "not ready":
+                self.media_label.set_label("Drive is reading the disc…")
+            if getattr(m, "unmounted", None) or self._unmounted_at_start:
+                self._unmounted_at_start = False
+                self.toast("Unmounted the disc so Kiln can read it")
+        run_in_thread(work, done)
 
     def _poll(self):
         if self.busy:
@@ -1057,9 +1109,11 @@ class KilnWindow(Adw.ApplicationWindow):
             self.load_drives()      # a USB burner may have been plugged in
         elif self.drive and not os.path.exists(self.drive):
             self.load_drives()      # ...or unplugged
-        elif self.media is None or not self.media.present:
-            # Only poll an empty drive; probing a loaded one would spin it up
-            self.probe()
+        else:
+            # Watches the tray through the kernel. xorriso only runs when a
+            # disc shows up, so an open tray stays open and a loaded disc
+            # isn't spun up every few seconds.
+            self.probe(quiet=True)
         return True
 
     def set_media(self, m):

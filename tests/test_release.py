@@ -147,6 +147,24 @@ class MediaTests(unittest.TestCase):
             "Media summary: 1 session, 12 tracks, closed CD-RW\n")
         self.assertEqual((m.readable_sectors, m.tracks, m.sessions), (22650, 12, 1))
 
+    def test_sysfs_drives(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "sr0", "device"))
+            os.makedirs(os.path.join(root, "sda", "device"))
+            for attr, value in (("vendor", "Optiarc \n"), ("model", "DVD RW AD-5240S\n")):
+                with open(os.path.join(root, "sr0", "device", attr), "w") as f:
+                    f.write(value)
+            drives = media.sysfs_drives(root)
+        self.assertEqual([(d.path, d.name) for d in drives],
+                         [("/dev/sr0", "Optiarc DVD RW AD-5240S")])
+
+    def test_busy_drive(self):
+        m = media.parse_media("libburn : SORRY : Cannot open busy device '/dev/sr0' : "
+                              "Device or resource busy\n")
+        self.assertTrue(m.busy)
+        self.assertFalse(m.present)
+        self.assertIn("busy", m.describe())
+
     def test_mounts(self):
         text = ("/dev/sda1 / ext4 rw 0 0\n"
                 "/dev/sr0 /media/u/My\\040Disc iso9660 ro,nosuid 0 0\n")
