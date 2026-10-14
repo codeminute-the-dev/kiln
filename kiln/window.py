@@ -573,6 +573,11 @@ class DataPage(Page):
                      "Files with the same name replace the old ones.")
         self.append_row.connect("notify::active", lambda *_: self.update())
         disc.add(self.append_row)
+        self.open_row = Adw.SwitchRow(
+            title="Leave disc open",
+            subtitle="Allow adding more files later as new sessions. Some older "
+                     "players only read closed discs.")
+        disc.add(self.open_row)
 
         files = Adw.PreferencesGroup(title="Contents")
         suffix = Gtk.Box(spacing=6)
@@ -638,6 +643,7 @@ class DataPage(Page):
     def update(self):
         m = self.window.media
         self.append_row.set_sensitive(bool(m and m.present and m.appendable and not m.blank))
+        self.open_row.set_sensitive(not self.appending)
         self.stack.set_visible_child_name("items" if self.rows else "empty")
         used = self.used_bytes() if self.rows else 0
         total = m.free_bytes if m and m.present and m.free_sectors else 0
@@ -651,6 +657,7 @@ class DataPage(Page):
     def burn(self):
         items = [r.path for r in self.rows]
         append = self.appending
+        leave_open = append or self.open_row.get_active()
         try:
             jobs.check_writable(self.window.media, self.used_bytes(), append=append)
         except jobs.PreflightError as e:
@@ -659,7 +666,8 @@ class DataPage(Page):
         label = self.label.get_text()
         self.window.start_job("Adding Session" if append else "Burning Data Disc",
                               lambda d, o, r, rep:
-                              jobs.run_data(d, items, label, o, r, rep, append=append),
+                              jobs.run_data(d, items, label, o, r, rep, append=append,
+                                            leave_open=leave_open),
                               copies=not append)
 
 
@@ -943,8 +951,19 @@ class KilnWindow(Adw.ApplicationWindow):
 
     def open_paths(self, paths):
         """Files opened from the file manager or command line."""
-        images = [p for p in paths if p.lower().endswith(IMAGE_EXTENSIONS)]
-        page = self.pages[2] if images and len(images) == len(paths) else self.pages[0]
+        def is_audio(p):
+            if p.lower().endswith(audio.PLAYLIST_EXTENSIONS):
+                return True
+            content_type, _uncertain = Gio.content_type_guess(p, None)
+            return Gio.content_type_is_a(content_type, "audio/*") or \
+                content_type.startswith("audio/")
+
+        if all(p.lower().endswith(IMAGE_EXTENSIONS) for p in paths):
+            page = self.pages[2]
+        elif all(is_audio(p) for p in paths):
+            page = self.pages[0]
+        else:
+            page = self.pages[1]        # folders and anything else
         self.view_stack.set_visible_child(page)
         page.add_paths(paths)
 
