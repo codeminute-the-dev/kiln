@@ -76,6 +76,11 @@ _EXPLANATIONS = [
     (("SCSI error", "Write error", "write error", "MEDIUM ERROR", "Medium error"),
      "The drive reported a write error. The disc may be faulty; try another "
      "disc or a lower speed."),
+    (("Access to file is not allowed", "Cannot open file", "Failed to open"),
+     "One of the files couldn't be read. Check that you can open it, then try again."),
+    (("SG_ERR_DID_BAD_TARGET", "device not responding", "No drives found"),
+     "The burner stopped responding, as if it was unplugged. Check its cable; "
+     "on desktop PCs try another SATA cable or port."),
 ]
 
 
@@ -106,9 +111,19 @@ class Runner:
     def __init__(self):
         self._proc = None
         self.cancelled = False
+        self._abort = None
 
     def cancel(self):
         self.cancelled = True
+        self._interrupt()
+
+    def abort(self, error):
+        """Stop the running command and raise error from run() instead of
+        its result. Used when the output shows the burn can't be trusted."""
+        self._abort = error
+        self._interrupt()
+
+    def _interrupt(self):
         proc = self._proc
         if proc and proc.poll() is None:
             # SIGINT lets cdrskin/xorriso release the drive cleanly
@@ -165,6 +180,9 @@ class Runner:
 
         if self.cancelled:
             raise Cancelled()
+        if self._abort is not None:
+            error, self._abort = self._abort, None
+            raise error
         if returncode != 0:
             raise CommandFailed(argv, returncode, "\n".join(tail))
         return "\n".join(everything if keep_all else tail)

@@ -7,6 +7,7 @@ DEFAULTS = {
     "speed": "max",         # "max", "min" or a number like 4
     "eject": True,
     "verify": True,
+    "test_first": True,     # test run with the laser off before write-once burns
     "gap_seconds": 2,
 }
 

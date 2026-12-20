@@ -2,7 +2,7 @@
 
 A small GTK4 disc burner for Linux. Burns audio CDs (with CD-TEXT), data discs and ISO images, and checks the disc afterwards so a burn that silently wrote nothing gets reported as a failure instead of a success.
 
-> **Status: beta.** Erasing, audio CDs (with CD-TEXT and track gaps), data discs, ISO images and saving a disc as an image have all been tested end to end, with verification, on an Optiarc AD-5240S. BIN/CUE burning is not hardware tested yet, and adding a session doesn't work with that drive (Kiln detects and reports it). See the [changelog](CHANGELOG.md) for what is new in 0.2.0.
+> **Status: beta.** Erasing, audio CDs (with CD-TEXT and track gaps), data discs, ISO images and saving a disc as an image have all been tested end to end, with verification, on an Optiarc AD-5240S. BIN/CUE burning is not hardware tested yet, and adding a session doesn't work with that drive (Kiln detects and reports it). The test run, automatic disc reload and Check Again (see the [changelog](CHANGELOG.md)) are not hardware tested yet.
 
 ## Why
 
@@ -11,10 +11,11 @@ Kiln started after Brasero kept failing on an Optiarc AD-5240S drive:
 - its `wodim` backend reported successful burns at impossible speeds while the disc stayed blank
 - it kept treating a burned, closed CD-RW as blank, so it never offered to erase it before a reburn
 
-Kiln is built around two rules that come from that:
+Kiln is built around three rules that come from that:
 
 1. **Never trust a cached disc state.** Every check asks the drive directly through libburn.
 2. **Never trust "success".** After every burn Kiln reads the disc back before ejecting: every file against its MD5 for data discs, byte for byte for images, and the length of every track for audio CDs.
+3. **Don't waste discs.** Write-once discs get a test run with the laser off first, a drive that takes data faster than it can write is caught during that test, and a disc that merely couldn't be read back is reported as unchecked (with Check Again), not as failed.
 
 ## Features
 
@@ -23,12 +24,17 @@ Kiln is built around two rules that come from that:
 - **Disc image**: burn `.iso`, `.img` and BIN/CUE images.
 - **Save disc as image**: copy a data disc to an `.iso`, then burn it again.
 - **Erase**: quick or full, only offered for rewritable discs.
-- **Simulate**: a test burn with the laser off.
+- **Test run first**: CD-Rs and DVD-Rs are written with the laser off before the real burn, so drive and disc problems show up while the disc is still blank. On by default.
+- **Simulate only**: a test burn with the laser off, without the real burn.
+- **Check Again**: when the drive couldn't read a freshly burned disc, verify it again without burning another.
+- **Check Disc**: verify any disc later. Kiln's data discs are checked against the MD5 of every file; other data discs are read block by block.
 - **Copies**: burn another copy straight after a successful burn, or try again after a failed one.
-- Pre-flight checks: disc present, writable, fits, 80 minute / 99 track limits, audio only on CDs, enough free space to prepare the audio.
+- Pre-flight checks: disc present, writable, fits, 80 minute / 99 track limits, audio only on CDs, audio and images only on blank write-once discs, every file readable, enough free space to prepare the audio.
+- Warns before burning a write-once disc when the kernel log shows the burner losing its connection recently (that needs the `adm` or `systemd-journal` group to read).
+- Notices a drive taking data faster than it can write it, a sign it isn't writing at all.
 - Rewritable discs that already have data are erased automatically before burning. Automounted discs are unmounted first.
 - Failed burns explain common causes in plain words, with the tool output under Details.
-- Blocks suspend and logout while a burn is running, asks before closing mid-burn, and sends a notification when a job finishes in the background.
+- Blocks suspend and logout while a burn is running, asks before closing or cancelling mid-burn, and sends a notification when a job finishes in the background.
 - Preferences for the default speed, ejecting, verification and track pause.
 - Every command and its output is logged to `~/.cache/kiln/kiln.log` (rotated at 1 MiB).
 
@@ -87,10 +93,13 @@ Files can be opened directly: `kiln *.flac` or `kiln album.m3u` starts an audio 
 | BIN/CUE image | `cdrskin -sao cuefile=` |
 | Data disc | `xorriso -md5 on -map ... -commit` (`-dev` to add a session) |
 | Erase | `xorriso -blank` |
-| Simulation | `cdrskin -dummy`, `xorriso -dummy on` |
+| Test run, simulation | `cdrskin -dummy`, `xorriso -dummy on` |
 | Audio verification | `cdrskin -toc`, every track length compared |
 | Data verification | `xorriso -check_md5_r` |
+| Checking discs without checksums | `xorriso -check_media` |
 | Image verification | the disc read back and compared byte for byte |
+| Reloading an unreadable disc | `CDROMEJECT` / `CDROMCLOSETRAY` ioctls |
+| Drive health | `journalctl -k`, matched to the drive's ATA port and SCSI address |
 | Save disc as image | the disc read directly, sized from its ISO 9660 descriptor |
 
 Audio is decoded with GStreamer to 44.1 kHz / 16-bit / stereo WAV before burning. CD-TEXT is written in ISO-8859-1; characters outside it become `_`.

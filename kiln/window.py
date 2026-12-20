@@ -9,7 +9,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 from . import APP_ID, VERSION, audio, burn, jobs, media  # noqa: E402
-from .process import Cancelled, CommandFailed, Runner, log_path  # noqa: E402
+from .process import Cancelled, CommandFailed, Runner, log, log_path  # noqa: E402
 from .settings import Settings, pick_speed  # noqa: E402
 
 IMAGE_EXTENSIONS = (".iso", ".img", ".cue", ".bin")
@@ -68,7 +68,7 @@ class BurnDialog(Adw.Dialog):
         self._on_cancel = None
         self._on_closed = on_closed
         self._on_progress = on_progress
-        self._again = None
+        self._ruins = None          # kind of write-once disc a cancel would ruin
         self._finished = False
         self._started = 0.0
         self._fraction_start = None
@@ -91,11 +91,10 @@ class BurnDialog(Adw.Dialog):
         self.log_expander = Gtk.Expander(label="Details", child=scroller, visible=False)
 
         buttons = Gtk.Box(spacing=12, halign=Gtk.Align.END)
-        self.again_button = Gtk.Button(visible=False)
-        self.again_button.connect("clicked", self._again_clicked)
+        self.extra_buttons = Gtk.Box(spacing=12)
         self.button = Gtk.Button(label="Cancel")
         self.button.connect("clicked", self._clicked)
-        buttons.append(self.again_button)
+        buttons.append(self.extra_buttons)
         buttons.append(self.button)
 
         for w in (self.phase, self.bar, self.detail, self.timing, self.explanation,
@@ -110,12 +109,18 @@ class BurnDialog(Adw.Dialog):
         self._clock_id = 0
         self.connect("closed", self._closed)
 
-    def start(self, on_cancel):
-        """(Re)arm the dialog for a run of the job."""
+    def start(self, on_cancel, ruins=None):
+        """(Re)arm the dialog for a run of the job.
+
+        ruins names the write-once disc in the drive ("CD-R"), so cancelling
+        while it is being written asks first.
+        """
         self._on_cancel = on_cancel
+        self._ruins = ruins
         self._finished = False
         self._started = time.monotonic()
         self._fraction_start = None
+        self._phase = ""
         self.set_can_close(False)
         self.phase.set_label("Starting")
         self.bar.set_fraction(0)
@@ -124,7 +129,7 @@ class BurnDialog(Adw.Dialog):
         self.timing.set_label("")
         self.explanation.set_visible(False)
         self.log_expander.set_visible(False)
-        self.again_button.set_visible(False)
+        self._set_extra_buttons([])
         self.button.set_label("Cancel")
         self.button.set_sensitive(True)
         self.button.remove_css_class("suggested-action")
@@ -183,8 +188,16 @@ class BurnDialog(Adw.Dialog):
             GLib.source_remove(self._pulse_id)
             self._pulse_id = 0
 
-    def finish(self, ok, message, log_text="", explanation="", again=None):
-        """again is (label, callback) for a follow-up button, or None."""
+    def _set_extra_buttons(self, actions):
+        while (child := self.extra_buttons.get_first_child()) is not None:
+            self.extra_buttons.remove(child)
+        for label, callback in actions:
+            button = Gtk.Button(label=label)
+            button.connect("clicked", lambda _b, cb=callback: cb())
+            self.extra_buttons.append(button)
+
+    def finish(self, ok, message, log_text="", explanation="", again=()):
+        """again lists (label, callback) pairs for follow-up buttons."""
         self._finished = True
         self._stop_pulse()
         self.phase.set_label("Done" if ok else "Failed")
@@ -199,10 +212,7 @@ class BurnDialog(Adw.Dialog):
         if log_text:
             self.log.get_buffer().set_text(log_text)
             self.log_expander.set_visible(True)
-        self._again = again
-        if again:
-            self.again_button.set_label(again[0])
-            self.again_button.set_visible(True)
+        self._set_extra_buttons([a for a in again if a])
         self.button.set_label("Close")
         self.button.set_sensitive(True)
         self.button.add_css_class("suggested-action")
@@ -213,14 +223,31 @@ class BurnDialog(Adw.Dialog):
     def _clicked(self, _button):
         if self._finished:
             self.close()
+        elif self._ruins and self._phase in jobs.WRITE_PHASES:
+            self._confirm_cancel()
         else:
-            self.button.set_sensitive(False)
-            self.button.set_label("Cancelling…")
-            self._on_cancel()
+            self._cancel()
 
-    def _again_clicked(self, _button):
-        if self._again:
-            self._again[1]()
+    def _cancel(self):
+        self.button.set_sensitive(False)
+        self.button.set_label("Cancelling…")
+        self._on_cancel()
+
+    def _confirm_cancel(self):
+        dialog = Adw.AlertDialog(
+            heading="Stop burning?",
+            body=f"A {self._ruins} can't be erased, so stopping now leaves it unusable.")
+        dialog.add_response("keep", "Keep Burning")
+        dialog.add_response("stop", "Stop Burning")
+        dialog.set_response_appearance("stop", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("keep")
+        dialog.set_close_response("keep")
+
+        def response(_d, r):
+            if r == "stop" and not self._finished:
+                self._cancel()
+        dialog.connect("response", response)
+        dialog.present(self)
 
     def _closed(self, _dialog):
         if self._on_closed:
@@ -521,11 +548,9 @@ class AudioPage(Page):
         except jobs.PreflightError as e:
             self.window.error("Can't burn yet", str(e))
             return
-        job = jobs.AudioJob(tracks, self.album_title.get_text(), self.album_artist.get_text())
-        self.window.start_job(
-            "Burning Audio CD",
-            lambda d, o, r, rep: job(d, dataclasses.replace(o, gap_seconds=gap), r, rep),
-            copies=True, cleanup=job.cleanup)
+        job = jobs.AudioJob(tracks, self.album_title.get_text(), self.album_artist.get_text(),
+                            gap)
+        self.window.start_job("Burning Audio CD", job, copies=True, cleanup=job.cleanup)
 
 
 class ItemRow(Adw.ActionRow):
@@ -659,15 +684,13 @@ class DataPage(Page):
         append = self.appending
         leave_open = append or self.open_row.get_active()
         try:
-            jobs.check_writable(self.window.media, self.used_bytes(), append=append)
+            jobs.check_writable(self.window.media, self.used_bytes(), append=append,
+                                can_append=True)
         except jobs.PreflightError as e:
             self.window.error("Can't burn yet", str(e))
             return
-        label = self.label.get_text()
-        self.window.start_job("Adding Session" if append else "Burning Data Disc",
-                              lambda d, o, r, rep:
-                              jobs.run_data(d, items, label, o, r, rep, append=append,
-                                            leave_open=leave_open),
+        job = jobs.DataJob(items, self.label.get_text(), append=append, leave_open=leave_open)
+        self.window.start_job("Adding Session" if append else "Burning Data Disc", job,
                               copies=not append)
 
 
@@ -758,8 +781,7 @@ class ImagePage(Page):
         except jobs.PreflightError as e:
             self.window.error("Can't burn yet", str(e))
             return
-        self.window.start_job("Burning Image", lambda d, o, r, rep:
-                              jobs.run_image(d, image, o, r, rep), copies=True)
+        self.window.start_job("Burning Image", jobs.ImageJob(image), copies=True)
 
 
 # ---------------------------------------------------------------- preferences
@@ -795,6 +817,15 @@ class PreferencesDialog(Adw.PreferencesDialog):
                                active=settings["verify"])
         verify.connect("notify::active", lambda r, _p: self._verify_changed(window, r))
         group.add(verify)
+
+        test = Adw.SwitchRow(title="Test run before burning write-once discs",
+                             subtitle="CD-Rs and DVD-Rs are written once with the laser off "
+                                      "first. It takes twice as long, but drive and disc "
+                                      "problems show up before the disc is used.",
+                             active=settings["test_first"])
+        test.connect("notify::active", lambda r, _p: self._set(window, "test_first",
+                                                               r.get_active()))
+        group.add(test)
 
         audio_group = Adw.PreferencesGroup(title="Audio CDs")
         gap = Adw.SpinRow.new_with_range(0, 4, 1)
@@ -860,6 +891,7 @@ class KilnWindow(Adw.ApplicationWindow):
                                                  policy=Adw.ViewSwitcherPolicy.WIDE))
         menu = Gio.Menu()
         section = Gio.Menu()
+        section.append("Check Disc", "win.check-disc")
         section.append("Save Disc as Image…", "win.save-image")
         section.append("Open Log Folder", "win.open-log")
         menu.append_section(None, section)
@@ -892,9 +924,15 @@ class KilnWindow(Adw.ApplicationWindow):
                                             active=self.settings["eject"])
         self.verify_switch = Gtk.CheckButton(label="Verify after burning",
                                              active=self.settings["verify"])
-        self.simulate_switch = Gtk.CheckButton(label="Simulate (laser off, nothing is written)")
+        self.test_switch = Gtk.CheckButton(
+            label="Test run first on write-once discs",
+            tooltip_text="Write the disc with the laser off before burning it for real, so "
+                         "a problem shows up before the disc is used",
+            active=self.settings["test_first"])
+        self.simulate_switch = Gtk.CheckButton(label="Simulate only (laser off, nothing is written)")
         self.simulate_switch.connect("toggled", self._simulate_toggled)
-        for w in (self.eject_switch, self.verify_switch, self.simulate_switch):
+        for w in (self.eject_switch, self.verify_switch, self.test_switch,
+                  self.simulate_switch):
             options.append(w)
         self.options_button = Gtk.MenuButton(label="Options", tooltip_text="Burn options",
                                              popover=Gtk.Popover(child=options))
@@ -940,6 +978,7 @@ class KilnWindow(Adw.ApplicationWindow):
             and self.current_page.burn(),
             "eject": self.eject,
             "refresh": self.probe,
+            "check-disc": self.check_disc,
             "save-image": self.save_image,
             "open-log": self.open_log,
             "preferences": lambda: PreferencesDialog(self).present(self),
@@ -1000,7 +1039,7 @@ class KilnWindow(Adw.ApplicationWindow):
                             eject=self.eject_switch.get_active(),
                             verify=self.verify_switch.get_active(),
                             dummy=self.simulate_switch.get_active(),
-                            gap_seconds=self.settings["gap_seconds"])
+                            test_first=self.test_switch.get_active())
 
     def _simulate_toggled(self, button):
         self.options_button.set_label("Options (simulate)" if button.get_active() else "Options")
@@ -1010,6 +1049,8 @@ class KilnWindow(Adw.ApplicationWindow):
             self.eject_switch.set_active(self.settings["eject"])
         elif key == "verify":
             self.verify_switch.set_active(self.settings["verify"])
+        elif key == "test_first":
+            self.test_switch.set_active(self.settings["test_first"])
         elif key == "speed" and self.media:
             self.speed_dropdown.set_selected(pick_speed(self.settings["speed"],
                                                         self.media.write_speeds))
@@ -1166,6 +1207,21 @@ class KilnWindow(Adw.ApplicationWindow):
         dialog.connect("response", response)
         dialog.present(self)
 
+    def check_disc(self):
+        """Verify the disc in the drive: files against their MD5s when it has
+        them, otherwise a read of every block."""
+        if not self.drive:
+            return
+        m = self.media
+        if not m or not m.present:
+            self.error("No disc", "Insert a disc to check it.")
+            return
+        if m.blank:
+            self.error("Blank disc", "This disc is blank, so there is nothing to check.")
+            return
+        self.start_job("Checking Disc", lambda d, _o, r, rep: jobs.check_disc(d, r, rep),
+                       writes=False)
+
     def save_image(self):
         if not self.drive:
             return
@@ -1188,7 +1244,7 @@ class KilnWindow(Adw.ApplicationWindow):
 
             self.start_job("Saving Disc Image", lambda drv, _o, r, rep:
                            jobs.save_disc_image(drv, dest, r, rep),
-                           follow_up=("Burn This Image…", burn_it))
+                           follow_up=("Burn This Image…", burn_it), writes=False)
         dialog.save(self, None, done)
 
     def open_log(self):
@@ -1246,68 +1302,149 @@ class KilnWindow(Adw.ApplicationWindow):
 
     # ---- jobs
 
-    def start_job(self, title, job, copies=False, cleanup=None, follow_up=None):
+    def start_job(self, title, job, copies=False, cleanup=None, follow_up=None, writes=True):
         """Run job(drive, options, runner, report) with a progress dialog.
 
         copies offers "Burn Another Copy" after success and "Try Again" after
-        a failure; follow_up is an extra (label, callback) for success.
+        a failure; follow_up is an extra (label, callback) for success. Jobs
+        with a check() method offer "Check Again" when verification fails.
+        writes is False for jobs that only read the disc.
         """
         if not self.drive or self.busy:
             return
-        dialog = BurnDialog(title, on_closed=cleanup, on_progress=self._show_progress)
-        self._job_dialog = dialog
-        dialog.present(self)
-        self._run_job(dialog, title, job, copies, follow_up, next_copy=False)
+
+        def go(overrides):
+            dialog = BurnDialog(title, on_closed=cleanup, on_progress=self._show_progress)
+            self._job_dialog = dialog
+            dialog.present(self)
+            self._run_job(dialog, title, job, copies, follow_up,
+                          "burn" if writes else "read", overrides)
+
+        if isinstance(job, jobs.Job):
+            self._check_drive_health(go)
+        else:
+            go({})
+
+    def _check_drive_health(self, go):
+        """Warn before a write-once burn on a drive that recently dropped
+        off the bus: one did that, then faked a whole DVD-R burn."""
+        drive, m = self.drive, self.media
+        if not (m and m.write_once and m.blank) or self.simulate_switch.get_active():
+            go({})
+            return
+        self.busy = True        # no second job while the log is read
+
+        def done(ago, _error):
+            self.busy = False
+            if ago is None:
+                go({})
+                return
+            if ago < 3600:
+                when = f"{max(int(ago // 60), 1)} min ago"
+            elif ago < 2 * 86400:
+                when = f"{int(ago // 3600)} h ago"
+            else:
+                when = f"{int(ago // 86400)} days ago"
+            body = (f"The system log shows the burner losing its connection to the computer "
+                    f"{when}. A drive in that state can report a burn as successful "
+                    f"without writing anything, and a {m.kind} can't be erased and reused.\n\n"
+                    "Reseating or replacing the drive's cable (or using another SATA "
+                    "port) usually fixes it.")
+            if m.can_simulate:
+                body += " A test run with the laser off catches some of these failures " \
+                        "before the disc is used."
+            dialog = Adw.AlertDialog(heading="This burner has had connection trouble",
+                                     body=body)
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("burn", "Burn Anyway")
+            dialog.set_response_appearance("burn", Adw.ResponseAppearance.DESTRUCTIVE)
+            if m.can_simulate:
+                dialog.add_response("test", "Test Run, Then Burn")
+                dialog.set_response_appearance("test", Adw.ResponseAppearance.SUGGESTED)
+                dialog.set_default_response("test")
+            dialog.set_close_response("cancel")
+
+            def response(_d, r):
+                if r == "test":
+                    go({"test_first": True})
+                elif r == "burn":
+                    go({})
+            dialog.connect("response", response)
+            dialog.present(self)
+
+        run_in_thread(lambda: media.drive_trouble(drive, within=7 * 86400), done)
 
     def _show_progress(self, fraction):
         self.set_title("Kiln" if fraction is None else f"{fraction * 100:.0f}% · Kiln")
 
-    def _run_job(self, dialog, title, job, copies, follow_up, next_copy):
+    def _run_job(self, dialog, title, job, copies, follow_up, mode, overrides=None):
+        """mode: "burn", "copy" (eject, wait for a disc, burn), "retry" (burn
+        again, on a fresh disc if the last one is spent), "check" (verify
+        only) or "read" (a job that doesn't write)."""
         drive = self.drive
         if not drive or self.busy:
             return
-        opts = self.options()
+        overrides = overrides or {}
+        opts = dataclasses.replace(self.options(), **overrides)
         runner = Runner()
         self._runner = runner
-        dialog.start(runner.cancel)
+        m = self.media
+        writing = mode not in ("check", "read")
+        ruins = m.kind if m and m.write_once and not opts.dummy and writing else None
+        dialog.start(runner.cancel, ruins=ruins)
         self.busy = True
         app = self.get_application()
         cookie = app.inhibit(self, Gtk.ApplicationInhibitFlags.SUSPEND |
                              Gtk.ApplicationInhibitFlags.LOGOUT, title)
+        log(f"job: {title} ({mode}) {opts}")
 
         def report(phase, fraction, detail):
             GLib.idle_add(dialog.update, phase, fraction, detail)
 
         def work():
-            if next_copy:
+            if mode == "check":
+                return job.check(drive, opts, runner, report)
+            if mode == "copy":
                 jobs.eject(drive)
                 jobs.wait_for_writable_disc(drive, runner, report)
+            elif mode == "retry":
+                jobs.ensure_usable_disc(drive, runner, report)
             return job(drive, opts, runner, report)
 
-        def again():
-            self._run_job(dialog, title, job, copies, follow_up, next_copy=True)
-
-        def retry():
-            self._run_job(dialog, title, job, copies, follow_up, next_copy=False)
+        def rerun(next_mode, extra=None):
+            return lambda: self._run_job(dialog, title, job, copies, follow_up, next_mode,
+                                         {**overrides, **(extra or {})})
 
         def done(message, error):
             app.uninhibit(cookie)
             self.busy = False
             self._runner = None
             ok = error is None
+            retry = ("Try Again", rerun("retry")) if copies else None
             if ok:
-                more = follow_up or (("Burn Another Copy", again) if copies else None)
-                dialog.finish(True, message, again=more)
+                # a verified burn proves the drive writes, so copies skip the test run
+                proven = {"test_first": False} if opts.verify and not opts.dummy else None
+                more = follow_up or (("Burn Another Copy", rerun("copy", proven))
+                                     if copies else None)
+                dialog.finish(True, message, again=[more])
             elif isinstance(error, Cancelled):
-                dialog.finish(False, "Cancelled. A partly written disc may need erasing.")
+                dialog.finish(False, "Cancelled. A partly written disc may need erasing."
+                              if writing else "Cancelled.")
+            elif isinstance(error, jobs.TestRunFailed):
+                skip = ("Burn Without Test Run", rerun("burn", {"test_first": False}))
+                dialog.finish(False, str(error), error.tail, explanation=error.explanation,
+                              again=[skip if not opts.dummy else None])
+            elif isinstance(error, jobs.VerifyFailed):
+                check = ("Check Again", rerun("check")) if hasattr(job, "check") else None
+                dialog.finish(False, str(error), again=[check, retry])
             elif isinstance(error, CommandFailed):
                 dialog.finish(False, f"The burn failed ({error}).", error.tail,
-                              explanation=error.explanation,
-                              again=("Try Again", retry) if copies else None)
+                              explanation=error.explanation, again=[retry])
             else:
-                dialog.finish(False, str(error),
-                              again=("Try Again", retry) if copies and not isinstance(
-                                  error, jobs.PreflightError) else None)
+                dialog.finish(False, str(error), again=[
+                    retry if not isinstance(error, jobs.PreflightError) else None])
+            outcome = "done" if ok else f"failed ({type(error).__name__})"
+            log(f"job: {title} {outcome}: {message if ok else error}")
             if not isinstance(error, Cancelled):
                 self._notify(title, ok, message if ok else str(error))
             if self._close_after_job:

@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+Fewer coasters. Every change here comes from a burn in the log that went wrong, or was reported wrong.
+
+### Good discs are no longer reported as failed
+- Right after a burn, some drives can't read the new disc until it is taken out and put back. Two data CDs burned on 2026-11-29 were fine but failed verification this way. Kiln now waits longer between checks, and if the drive still can't read the disc after 45 seconds it opens and closes the tray itself and tries again. Drives that can't close their own tray ask for a push.
+- A disc that can't be read back is no longer called empty. Kiln says it couldn't check the disc, and a **Check Again** button verifies it again without burning anything. Discs proven bad (still blank, wrong files, wrong track lengths) are still reported as failures.
+- A disc the desktop automounts while Kiln is waiting for it is unmounted again instead of blocking verification.
+- MD5 mismatches count each bad file once (one file used to show as three).
+
+### Bad burns are caught before they use up the disc
+- **Test run first**: CD-Rs and DVD-Rs are written once with the laser off before the real burn (on by default, in Options and Preferences). A failure there leaves the disc blank, with a **Burn Without Test Run** button for when the drive or disc can't do test writes. DVD+R and BD-R can't do test writes, so they are burned straight away.
+- **Fake burn detection**: if a drive takes data faster than it can write the disc (sustained, more than 1.5 times its fastest speed for the disc), the test run stops and says so. This is what the failing Optiarc AD-5240S did on 2026-11-23: it "wrote" a DVD-R at 86x (24x at most), reported success and left the disc empty. During a real burn Kiln doesn't stop (that would ruin the disc), but the verification failure says what happened.
+- **Drive health**: before burning a write-once disc, Kiln reads the kernel log for the drive losing its connection (SATA link resets, the device going offline) in the last week, and warns with the option of a test run first. Both bad burns in the log came minutes after the drive had dropped out and been replugged.
+- Audio CDs and disc images need a blank write-once disc. Burning them onto a CD-R that already has a session added a second session that CD players and BIOSes ignore. Data discs on such a disc ask for "Add to existing disc" or a blank disc.
+- Data discs: unreadable files are reported before anything happens. xorriso refused them too, but only after a CD-RW had been erased for the burn.
+- Stopping a burn on a write-once disc while it is being written asks first.
+- "Try Again" on a write-once disc that the failed burn used up ejects it and waits for a blank one.
+- The burn fifo is 16 MiB instead of 4 MiB, so slow sources (USB disks, network shares) are less likely to starve the drive.
+
+### Checking discs
+- **Check Disc** (main menu) checks the disc in the drive at any time, for example one whose burn dialog you already closed, or an old disc you don't trust. Data discs burned by Kiln are checked file by file against the MD5 stored on them. Other data discs are read block by block and any unreadable area is reported. Audio CDs get their track list read.
+- A "Full Erase" that finishes too fast to have covered the whole disc is reported. The Optiarc AD-5240S finishes them in 3 seconds on a CD-RW, which means it only does a quick erase.
+
+### Other
+- After a verified burn, "Burn Another Copy" skips the test run: the drive has just shown that it writes.
+- Job starts and outcomes are written to the log, with the options used, and probes log the disc's product ID and top write speed.
+- The capacity bar counts files the way they sit on the disc (rounded to 2 KiB sectors), so many small files no longer underestimate.
+- A failed erase before burning offers Try Again.
+- Failures explain unreadable source files and a burner that stopped responding.
+
 ## 0.2.1 (2026-10-14)
 
 - Kiln no longer closes the tray while you're changing the disc. It used to check an empty drive with xorriso every few seconds, and libburn closes an open tray when it takes the drive. Kiln now asks the kernel for the tray state first and only reads the disc once one is in and the tray is shut.

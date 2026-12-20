@@ -10,6 +10,25 @@ from unittest import mock
 from kiln import audio, burn, jobs, media, process, settings
 
 
+# Commands run by the tests log to $XDG_CACHE_HOME/kiln/kiln.log; keep them
+# out of the real log.
+_isolated = []
+
+
+def setUpModule():
+    cache = tempfile.TemporaryDirectory()
+    env = mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache.name})
+    env.start()
+    _isolated.extend([env, cache])
+
+
+def tearDownModule():
+    env, cache = _isolated
+    env.stop()
+    cache.cleanup()
+    _isolated.clear()
+
+
 class FakeRunner:
     cancelled = False
 

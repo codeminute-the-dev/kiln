@@ -4,6 +4,9 @@ Every job runs in a worker thread and reports through
 report(phase, fraction, detail). Nothing is ejected until verification has
 read the disc, so a tool that claims success without writing (wodim on some
 drives) cannot slip through.
+
+A job is called to burn and verify, and its check() method verifies again
+without burning, for when the first check couldn't read the disc.
 """
 
 import dataclasses
@@ -22,6 +25,18 @@ from .process import Cancelled, CommandFailed, Runner, log
 # report an unknown status and the TOC can't be read.
 SETTLE_TIMEOUT = 90
 SETTLE_INTERVAL = 3
+SETTLE_INTERVAL_MAX = 6
+
+# Some drives never read a freshly burned disc until it is taken out and put
+# back (seen on the Optiarc AD-5240S with a small data CD; the disc was fine).
+# After this long Kiln reloads the disc itself.
+RELOAD_AFTER = 45
+# How long to wait for someone to push a tray in that the drive can't close
+TRAY_WAIT = 300
+
+# Phases in which stopping ruins a write-once disc
+WRITE_PHASES = ("Writing", "Writing lead-in", "Finalizing")
+TEST_PHASE = "Test run"
 
 # Audio track lengths on the disc may differ from the source by the pre-gap
 # of the next track and libburn's rounding to whole sectors.
@@ -32,11 +47,50 @@ STALE_WORKDIR_AGE = 3600
 
 
 class VerifyFailed(Exception):
-    pass
+    """Reading the disc back showed the burn didn't work."""
+
+
+class VerifyInconclusive(VerifyFailed):
+    """The disc couldn't be read back, so the burn is unproven either way."""
+
+
+UNREADABLE = ("The burn finished, but the drive couldn't read the disc back, so it "
+              "isn't verified. That doesn't mean the disc is bad: take it out, put it "
+              "back in and press Check Again.")
 
 
 class PreflightError(Exception):
     pass
+
+
+class TestRunFailed(Exception):
+    """The test run with the laser off failed. The disc wasn't written."""
+
+    def __init__(self, message, tail="", explanation=""):
+        super().__init__(message)
+        self.tail = tail
+        self.explanation = explanation
+
+
+class EraseFailed(Exception):
+    pass
+
+
+class DriveFaking(TestRunFailed):
+    """The drive took data faster than it can write (SpeedWatch tripped)."""
+
+    def __init__(self, watch, what="test run"):
+        super().__init__(
+            f"Kiln stopped the {what} because " + faking_text(watch) + " The disc "
+            "hasn't been written to.",
+            explanation="Failing drives and loose cables do this. Reseat or replace the "
+                        "drive's cable (on a desktop PC, try another SATA cable and port), "
+                        "then try again.")
+
+
+def faking_text(watch):
+    return (f"the drive took the data at {watch.peak:.0f}x, but it can write this disc "
+            f"at {watch.max_speed:g}x at most, so the data isn't really going onto it.")
 
 
 @dataclasses.dataclass
@@ -46,7 +100,7 @@ class Options:
     eject: bool = True
     verify: bool = True
     dummy: bool = False         # simulate: laser off, nothing is written
-    gap_seconds: float = 2.0    # audio only
+    test_first: bool = False    # write-once discs: simulate, then burn for real
 
 
 def _cache_dir():
@@ -101,16 +155,71 @@ def clean_stale_workdirs(cache=None, now=None):
     return removed
 
 
-def wait_for_written_disc(drive, runner, timeout=SETTLE_TIMEOUT, min_sessions=1):
-    """Probe until the drive reports a disc with data, or give up."""
-    deadline = time.monotonic() + timeout
+def wait_for_written_disc(drive, runner, report=None, timeout=SETTLE_TIMEOUT,
+                          min_sessions=1):
+    """Probe until the drive reports a disc with data, or give up.
+
+    Right after a burn drives take a while to read the new table of
+    contents. If one still can't after RELOAD_AFTER seconds, the disc is
+    reloaded once, which is what a person would do. Returns the last probe.
+    """
+    start = time.monotonic()
+    deadline = start + timeout
+    interval = SETTLE_INTERVAL
+    reloaded = False
     while True:
+        # An open tray means someone is at it, and probing would pull it in
+        # under their hands. ("empty" isn't trusted: a drive that can't make
+        # sense of a disc tells the kernel there is none.)
+        if media.tray_status(drive) == "open":
+            if report:
+                report("Verifying", None, "Close the tray so Kiln can check the disc")
+            if time.monotonic() >= deadline + TRAY_WAIT:
+                return media.Media()
+            _sleep(SETTLE_INTERVAL, runner)
+            continue
+        _unmount_quietly(drive)
         m = media.probe(drive)
         if m.present and not m.blank and m.sessions >= min_sessions:
             return m
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if not reloaded and now - start >= RELOAD_AFTER and (m.unreadable or not m.present):
+            reloaded = True
+            reload_disc(drive, runner, report)
+            deadline = time.monotonic() + timeout
+            interval = SETTLE_INTERVAL
+            continue
+        if now >= deadline:
             return m
-        _sleep(SETTLE_INTERVAL, runner)
+        _sleep(interval, runner)
+        # each probe takes the drive for a moment; don't keep it from settling
+        interval = min(interval + 1, SETTLE_INTERVAL_MAX)
+
+
+def reload_disc(drive, runner, report=None):
+    """Open and close the tray so the drive reads the disc afresh."""
+    log(f"reloading the disc in {drive}: the drive can't read it")
+    if report:
+        report("Verifying", None, "The drive can't read the new disc yet; reloading it")
+    media.open_tray(drive)
+    _sleep(2, runner)
+    if not (media.can_close_tray(drive) and media.close_tray(drive)):
+        if report:
+            report("Verifying", None, "Push the tray back in so Kiln can check the disc")
+    deadline = time.monotonic() + TRAY_WAIT
+    while media.tray_status(drive) == "open" and time.monotonic() < deadline:
+        _sleep(1, runner)
+    if report:
+        report("Verifying", None, "Waiting for the drive to read the disc")
+
+
+def _unmount_quietly(drive):
+    """The desktop may automount the disc while Kiln waits for it."""
+    if media.mounts_of(drive):
+        try:
+            release_drive(drive)
+        except PreflightError:
+            pass
 
 
 def wait_for_blank_disc(drive, runner, timeout=SETTLE_TIMEOUT):
@@ -124,19 +233,31 @@ def wait_for_blank_disc(drive, runner, timeout=SETTLE_TIMEOUT):
         _sleep(SETTLE_INTERVAL, runner)
 
 
-def wait_for_writable_disc(drive, runner, report):
-    """After ejecting for another copy: wait until a writable disc is in."""
-    report("Insert a disc", None, "Insert a blank or rewritable disc for the next copy")
+def wait_for_writable_disc(drive, runner, report, why="for the next copy"):
+    """After ejecting: wait until a blank or rewritable disc is in."""
+    report("Insert a disc", None, f"Insert a blank or rewritable disc {why}")
     while True:
         # probing with xorriso would close the tray while the disc is swapped
         if media.tray_status(drive) in (None, "disc"):
             m = media.probe(drive)
-            if m.present and (m.writable or m.rewritable):
+            if m.present and (m.blank or m.rewritable):
                 return m
             if m.present:
-                report("Insert a disc", None, f"This {m.kind} can't be written; "
+                report("Insert a disc", None, f"This {m.kind} already has data on it; "
                        "insert a blank or rewritable disc")
         _sleep(SETTLE_INTERVAL, runner)
+
+
+def ensure_usable_disc(drive, runner, report):
+    """Before trying again: a write-once disc from a failed burn is spent,
+    so ask for another instead of failing on it."""
+    if media.tray_status(drive) not in (None, "disc"):
+        return wait_for_writable_disc(drive, runner, report, "to try again")
+    m = media.probe(drive)
+    if m.present and m.write_once and not m.blank:
+        eject(drive)
+        return wait_for_writable_disc(drive, runner, report, "to try again")
+    return m
 
 
 def _sleep(seconds, runner):
@@ -174,6 +295,8 @@ def release_drive(drive):
 def erase_if_needed(drive, opts, runner, report):
     """Erase a rewritable disc that has data, and wait until it reads blank.
 
+    Returns a fresh probe of the disc.
+
     The burn tools can erase as part of the burn (blank=as_needed), but
     straight after erasing some drives (the Optiarc AD-5240S) keep reporting
     the disc as closed for about 25 s, so xorriso and cdrskin then refuse to
@@ -181,7 +304,7 @@ def erase_if_needed(drive, opts, runner, report):
     """
     m = media.probe(drive)
     if not (m.present and m.rewritable and not m.blank):
-        return
+        return m
     if opts.dummy:
         raise PreflightError("A simulation needs a blank disc; this one has data on it "
                              "and erasing it would not be a simulation. Erase it first.")
@@ -194,27 +317,75 @@ def erase_if_needed(drive, opts, runner, report):
     report("Erasing", None, "The disc has data on it")
     runner.run(burn.blank_command(drive, False), on_line)
     report("Erasing", None, "Waiting for the drive to report a blank disc")
-    if not wait_for_blank_disc(drive, runner).blank:
-        raise VerifyFailed("Erasing the disc before burning didn't leave it blank.")
+    m = wait_for_blank_disc(drive, runner)
+    if not m.blank:
+        raise EraseFailed("Erasing the disc before burning didn't leave it blank.")
+    return m
+
+
+def _on_disc(size):
+    """Every file starts on a new 2048 byte sector."""
+    return -(-size // media.SECTOR) * media.SECTOR
 
 
 def tree_size(path):
+    """Space a file or folder takes on the disc."""
     if os.path.isfile(path):
-        return os.path.getsize(path)
+        return _on_disc(os.path.getsize(path))
     total = 0
-    for root, _dirs, files in os.walk(path):
+    for root, dirs, files in os.walk(path):
+        total += media.SECTOR * len(dirs)
         for name in files:
             try:
-                total += os.path.getsize(os.path.join(root, name))
+                total += _on_disc(os.path.getsize(os.path.join(root, name)))
             except OSError:
                 pass
     return total
 
 
+def unreadable_files(items):
+    """Files and folders the burn tool won't be able to read.
+
+    xorriso refuses them before writing, but only after a rewritable disc
+    was erased for the burn; checking first keeps the disc as it was.
+    """
+    bad = []
+
+    def check(path):
+        if os.path.islink(path) or not os.path.isfile(path):
+            return              # links and special files are stored, not read
+        if not os.access(path, os.R_OK):
+            bad.append(path)
+
+    for item in items:
+        if not os.path.lexists(item):
+            bad.append(item)
+        elif os.path.isdir(item) and not os.path.islink(item):
+            for root, dirs, files in os.walk(item, onerror=lambda e: bad.append(e.filename)):
+                for name in dirs:
+                    d = os.path.join(root, name)
+                    if not os.path.islink(d) and not os.access(d, os.R_OK | os.X_OK):
+                        bad.append(d)
+                for name in files:
+                    check(os.path.join(root, name))
+        else:
+            check(item)
+    return sorted(set(bad))
+
+
+def check_readable(items):
+    bad = unreadable_files(items)
+    if bad:
+        shown = "\n".join(bad[:5]) + (f"\n… and {len(bad) - 5} more" if len(bad) > 5 else "")
+        raise PreflightError(f"Kiln can't read {len(bad)} of the files to burn, so the "
+                             f"burn would fail. Fix their permissions or remove them:\n{shown}")
+
+
 # ---------------------------------------------------------------- preflight
 
 
-def check_writable(m, needed_bytes, need_cd=False, append=False):
+def check_writable(m, needed_bytes, need_cd=False, append=False, can_append=False):
+    """can_append: the job could add to the disc instead (data discs)."""
     if not m or not m.present:
         raise PreflightError("Insert a disc first.")
     if need_cd and not m.is_cd:
@@ -223,8 +394,15 @@ def check_writable(m, needed_bytes, need_cd=False, append=False):
         if not m.appendable:
             raise PreflightError("This disc can't take another session. "
                                  "Turn off “Add to existing disc” to start over.")
-    elif not m.writable and not m.rewritable:
-        raise PreflightError("This disc is closed and can't be written. Insert a blank disc.")
+    elif m.write_once and not m.blank:
+        if not m.appendable:
+            raise PreflightError(f"This {m.kind} is closed and can't be written. "
+                                 "Insert a blank disc.")
+        # Burning a new disc onto one that has data writes a second session
+        # that hides the first; audio and images there don't play or boot.
+        hint = ("Turn on “Add to existing disc” to add the files to it, or insert "
+                "a blank disc." if can_append else "Insert a blank disc.")
+        raise PreflightError(f"This {m.kind} already has data on it. {hint}")
 
     # Rewritable discs get erased as needed, so their whole capacity counts
     capacity = m.free_bytes
@@ -267,30 +445,157 @@ def check_space(path, needed_bytes):
             f"{needed_bytes / 2**20:.0f} MiB needed, {free / 2**20:.0f} MiB free.")
 
 
+# ---------------------------------------------------------------- writing
+
+
+def _write(drive, opts, runner, report, m, command, new_progress, describe, cwd=None):
+    """Run the burn tool, after a test run with the laser off when that was
+    asked for and can save a write-once disc.
+
+    command(dummy) gives the argv, new_progress() a progress parser and
+    describe(progress) the detail line. Returns the real run's SpeedWatch.
+    """
+    if opts.test_first and not opts.dummy and m.write_once and m.blank:
+        if m.can_simulate:
+            _run_writer(drive, opts, runner, report, m, command, new_progress, describe,
+                        cwd, test=True)
+            report(TEST_PHASE, None, "Test passed. Waiting for the drive")
+            after = wait_for_blank_disc(drive, runner)
+            if not after.blank:
+                raise TestRunFailed(
+                    "After the test run the drive no longer reports a blank disc "
+                    f"({after.describe()}), so Kiln didn't burn it. A drive that writes "
+                    "with the laser meant to be off is faulty.")
+            m = after
+        else:
+            log(f"no test run: a {m.kind} can't be written with the laser off")
+    return _run_writer(drive, opts, runner, report, m, command, new_progress, describe,
+                       cwd, test=opts.dummy)
+
+
+def _run_writer(drive, opts, runner, report, m, command, new_progress, describe, cwd, test):
+    progress = new_progress()
+    max_speed = m.write_speeds[0] if m.write_speeds else None
+    watch = burn.SpeedWatch(max_speed, m.speed_unit)
+    testing = test and not opts.dummy     # Kiln's own test run, not a simulation
+    stopped = []
+
+    def on_line(line):
+        if not progress.feed(line):
+            return
+        if watch.feed(progress.bytes_written) and test and not stopped:
+            # nothing is written in a test, so stopping costs nothing
+            stopped.append(True)
+            runner.abort(DriveFaking(watch, "test run" if testing else "simulation"))
+        detail = describe(progress)
+        if testing:
+            report(TEST_PHASE, progress.fraction,
+                   "Laser off, nothing is written yet" + (f" · {detail}" if detail else ""))
+        else:
+            report(progress.phase, progress.fraction, detail)
+
+    if testing:
+        report(TEST_PHASE, 0.0, "Checking the drive and disc with the laser off first")
+    else:
+        report("Starting", 0.0, "Waiting for the drive")
+    try:
+        runner.run(command(test), on_line, cwd=cwd)
+    except CommandFailed as e:
+        if testing:
+            raise TestRunFailed(f"The test run failed ({e}), so Kiln didn't burn the "
+                                "disc. It hasn't been written to.",
+                                e.tail, e.explanation) from None
+        raise
+    if watch.tripped:
+        log(f"drive took data at {watch.peak:.1f}x; it offers {max_speed:g}x at most")
+    return watch
+
+
 # ---------------------------------------------------------------- jobs
 
 
-def _finish(drive, opts, message):
-    if opts.eject:
-        eject(drive)
-    if opts.dummy:
-        return "Simulation finished. Nothing was written to the disc."
-    if not opts.verify:
-        return message.replace(" and verified", "") + " (not verified)"
-    return message
+class Job:
+    """Calling a job burns and verifies; check() only verifies.
+
+    Subclasses provide burn(), verify() and done_message().
+    """
+
+    def __init__(self):
+        self.watch = None
+
+    def __call__(self, drive, opts, runner, report):
+        release_drive(drive)
+        self.watch = self.burn(drive, opts, runner, report)
+        if opts.verify and not opts.dummy:
+            self._verify(drive, runner, report)
+        return self.finish(drive, opts)
+
+    def check(self, drive, opts, runner, report):
+        """Verify again, for when the first check couldn't read the disc."""
+        release_drive(drive)
+        self._verify(drive, runner, report)
+        return self.finish(drive, dataclasses.replace(opts, verify=True, dummy=False))
+
+    def _verify(self, drive, runner, report):
+        report("Verifying", None, "Reading the disc back")
+        try:
+            self.verify(drive, runner, report)
+        except VerifyFailed as e:
+            if self.watch is not None and self.watch.tripped:
+                # the disc isn't merely unreadable: nothing went onto it
+                raise VerifyFailed(f"During the burn {faking_text(self.watch)} "
+                                   f"The drive is probably failing.\n\n{e}") from None
+            raise
+
+    def finish(self, drive, opts):
+        if opts.eject:
+            eject(drive)
+        if opts.dummy:
+            return "Simulation finished. Nothing was written to the disc."
+        message = self.done_message()
+        if not opts.verify:
+            message = message.replace(" and verified", "") + " (not verified)"
+            if self.watch is not None and self.watch.tripped:
+                message += (f"\n\nWarning: {faking_text(self.watch)} "
+                            "Check the disc before you rely on it.")
+        return message
+
+    def burn(self, drive, opts, runner, report):
+        raise NotImplementedError
+
+    def verify(self, drive, runner, report):
+        raise NotImplementedError
+
+    def done_message(self):
+        return "Disc written and verified."
 
 
-class AudioJob:
+def _detail_with_track(total):
+    def describe(progress):
+        detail = f"Track {progress.track} of {total}" if progress.track else ""
+        if progress.speed:
+            detail += f" at {progress.speed:g}x"
+        return detail
+    return describe
+
+
+def _detail_speed(progress):
+    return f"{progress.speed:g}x" if progress.speed else ""
+
+
+class AudioJob(Job):
     """Audio CD burn. Converted tracks are kept so further copies skip it.
 
     Call cleanup() once no more copies are wanted.
     """
 
-    def __init__(self, tracks, album_title, album_artist):
+    def __init__(self, tracks, album_title, album_artist, gap_seconds=0):
+        super().__init__()
         # snapshot, so edits made while the dialog is open don't leak in
         self.tracks = [dataclasses.replace(t) for t in tracks]
         self.album_title = album_title
         self.album_artist = album_artist
+        self.gap_seconds = gap_seconds
         self.workdir = None
         self.wavs = []
 
@@ -326,126 +631,115 @@ class AudioJob:
             f.write(audio.make_v07t_sheet(self.album_title, self.album_artist, tracks))
         self.wavs = wavs
 
-    def __call__(self, drive, opts, runner, report):
-        release_drive(drive)
+    def burn(self, drive, opts, runner, report):
+        check_audio(media.probe(drive), self.tracks, self.gap_seconds)
         self.prepare(runner, report)
-        erase_if_needed(drive, opts, runner, report)
-        tracks, wavs = self.tracks, self.wavs
+        # the disc may have been swapped while the tracks were converted
+        m = erase_if_needed(drive, opts, runner, report)
+        check_audio(m, self.tracks, self.gap_seconds)
+        wavs = self.wavs
         sheet = os.path.join(self.workdir, "cdtext.v07t")
+        return _write(drive, opts, runner, report, m,
+                      lambda dummy: burn.audio_command(
+                          drive, wavs, sheet, opts.speed, eject=False,
+                          gap_seconds=self.gap_seconds, dummy=dummy),
+                      lambda: burn.CdrskinProgress([os.path.getsize(w) for w in wavs]),
+                      _detail_with_track(len(wavs)))
 
-        progress = burn.CdrskinProgress([os.path.getsize(w) for w in wavs])
+    def verify(self, drive, runner, report):
+        verify_audio(drive, self.tracks, runner, self.gap_seconds, report)
 
-        def on_line(line):
-            if progress.feed(line):
-                detail = f"Track {progress.track} of {len(tracks)}" if progress.track else ""
-                if progress.speed:
-                    detail += f" at {progress.speed:g}x"
-                report(progress.phase, progress.fraction, detail)
-
-        report("Starting", 0.0, "Waiting for the drive")
-        runner.run(burn.audio_command(drive, wavs, sheet, opts.speed, eject=False,
-                                      gap_seconds=opts.gap_seconds, dummy=opts.dummy),
-                   on_line)
-
-        if opts.verify and not opts.dummy:
-            report("Verifying", None, "Reading the disc back")
-            verify_audio(drive, tracks, runner, opts.gap_seconds)
-        return _finish(drive, opts, f"Audio CD written and verified: {len(tracks)} tracks.")
+    def done_message(self):
+        return f"Audio CD written and verified: {len(self.tracks)} tracks."
 
 
-def run_data(drive, items, label, opts, runner: Runner, report, append=False,
-             leave_open=False):
-    release_drive(drive)
-    if not append:
-        erase_if_needed(drive, opts, runner, report)
-    before = media.probe(drive)
-    sessions_before = before.sessions if append else 0
+class DataJob(Job):
+    def __init__(self, items, label, append=False, leave_open=False):
+        super().__init__()
+        self.items = list(items)
+        self.label = label
+        self.append = append
+        self.leave_open = leave_open or append
+        self.sessions_before = 0
 
-    progress = burn.XorrisoProgress()
+    def burn(self, drive, opts, runner, report):
+        report("Checking files", None, "Making sure every file can be read")
+        check_readable(self.items)
+        m = media.probe(drive)
+        check_writable(m, 0, append=self.append, can_append=True)
+        if not self.append:
+            m = erase_if_needed(drive, opts, runner, report)
+        self.sessions_before = m.sessions if self.append else 0
+        return _write(drive, opts, runner, report, m,
+                      lambda dummy: burn.data_command(
+                          drive, self.items, self.label, opts.speed, eject=False,
+                          append=self.append, dummy=dummy, leave_open=self.leave_open),
+                      burn.XorrisoProgress, _detail_speed)
 
-    def on_line(line):
-        if progress.feed(line):
-            detail = f"{progress.speed:g}x" if progress.speed else ""
-            report(progress.phase, progress.fraction, detail)
+    def verify(self, drive, runner, report):
+        verify_data(drive, runner, report, self.sessions_before)
 
-    report("Starting", 0.0, "Waiting for the drive")
-    runner.run(burn.data_command(drive, items, label, opts.speed, eject=False,
-                                 append=append, dummy=opts.dummy, leave_open=leave_open),
-               on_line)
-
-    if opts.verify and not opts.dummy:
-        report("Verifying", None, "Reading the disc back")
-        m = wait_for_written_disc(drive, runner, min_sessions=sessions_before + 1)
-        if not m.present or m.blank or m.sessions < 1:
-            raise VerifyFailed("The burner reported success, but the disc still looks empty.")
-        if m.sessions <= sessions_before:
-            raise VerifyFailed(f"The drive took the data but the disc still lists "
-                               f"{m.sessions} session(s), so the new files can't be read. "
-                               "Some drives and discs don't support adding sessions; "
-                               "burn all the files to a fresh disc instead.")
-        report("Verifying", None, "Comparing every file with its checksum")
-        verify_md5(drive, runner, report)
-
-    what = "Session added to" if append else "Data disc"
-    return _finish(drive, opts, f"{what} “{burn.volume_label(label)}” written and verified.")
+    def done_message(self):
+        what = "Session added to" if self.append else "Data disc"
+        return f"{what} “{burn.volume_label(self.label)}” written and verified."
 
 
-def run_image(drive, image, opts, runner: Runner, report):
-    release_drive(drive)
-    erase_if_needed(drive, opts, runner, report)
-    cue = burn.cue_for(image)
-    if cue:
-        return _run_cue(drive, cue, opts, runner, report)
+class ImageJob(Job):
+    """An .iso/.img image, or BIN/CUE when the image has a cue sheet."""
 
-    size = os.path.getsize(image)
-    progress = burn.CdrskinProgress([size])
+    def __init__(self, image):
+        super().__init__()
+        self.image = image
+        self.cue = burn.cue_for(image)
+        self.tracks = []
 
-    def on_line(line):
-        if progress.feed(line):
-            detail = f"{progress.speed:g}x" if progress.speed else ""
-            report(progress.phase, progress.fraction, detail)
+    def burn(self, drive, opts, runner, report):
+        m = media.probe(drive)
+        if self.cue:
+            files, self.tracks = burn.parse_cue(self.cue)
+            check_writable(m, 0, need_cd=True)
+        else:
+            files = [self.image]
+            check_writable(m, os.path.getsize(self.image))
+        for f in files:
+            try:
+                with open(f, "rb") as src:
+                    src.read(media.SECTOR)
+            except OSError as e:
+                raise PreflightError(f"Can't read {os.path.basename(f)}: {e.strerror}.") \
+                    from None
+        m = erase_if_needed(drive, opts, runner, report)
 
-    report("Starting", 0.0, "Waiting for the drive")
-    runner.run(burn.image_command(drive, image, opts.speed, eject=False, dummy=opts.dummy),
-               on_line)
+        if not self.cue:
+            return _write(drive, opts, runner, report, m,
+                          lambda dummy: burn.image_command(drive, self.image, opts.speed,
+                                                           eject=False, dummy=dummy),
+                          lambda: burn.CdrskinProgress([os.path.getsize(self.image)]),
+                          _detail_speed)
 
-    if opts.verify and not opts.dummy:
-        report("Verifying", None, "Reading the disc back")
-        m = wait_for_written_disc(drive, runner)
-        if not m.present or m.blank or m.sessions < 1:
-            raise VerifyFailed("The burner reported success, but the disc still looks empty.")
-        compare_with_disc(drive, image, size, runner, report)
-    return _finish(drive, opts, f"{os.path.basename(image)} written and verified.")
+        sizes = [os.path.getsize(f) for f in files]
+        if len(files) != len(self.tracks):
+            sizes = [sum(sizes)]
+        return _write(drive, opts, runner, report, m,
+                      lambda dummy: burn.cue_command(drive, os.path.basename(self.cue),
+                                                     opts.speed, eject=False, dummy=dummy),
+                      lambda: burn.CdrskinProgress(sizes),
+                      _detail_with_track(len(self.tracks)),
+                      cwd=os.path.dirname(os.path.abspath(self.cue)))
 
+    def verify(self, drive, runner, report):
+        if self.cue:
+            if not self.tracks:
+                self.tracks = burn.parse_cue(self.cue)[1]
+            verify_cue(drive, len(self.tracks), runner, report)
+        else:
+            verify_image(drive, self.image, runner, report)
 
-def _run_cue(drive, cue, opts, runner, report):
-    files, tracks = burn.parse_cue(cue)
-    progress = burn.CdrskinProgress([os.path.getsize(f) for f in files]
-                                    if len(files) == len(tracks) else
-                                    [sum(os.path.getsize(f) for f in files)])
-
-    def on_line(line):
-        if progress.feed(line):
-            detail = f"Track {progress.track} of {len(tracks)}" if progress.track else ""
-            if progress.speed:
-                detail += f" at {progress.speed:g}x"
-            report(progress.phase, progress.fraction, detail)
-
-    report("Starting", 0.0, "Waiting for the drive")
-    runner.run(burn.cue_command(drive, os.path.basename(cue), opts.speed, eject=False,
-                                dummy=opts.dummy),
-               on_line, cwd=os.path.dirname(os.path.abspath(cue)))
-
-    if opts.verify and not opts.dummy:
-        report("Verifying", None, "Reading the disc back")
-        m = wait_for_written_disc(drive, runner)
-        if not m.present or m.blank:
-            raise VerifyFailed("The burner reported success, but the disc is still blank.")
-        found = _read_toc_until(drive, runner, lambda lengths: len(lengths) == len(tracks))
-        if len(found) != len(tracks):
-            raise VerifyFailed(f"Expected {len(tracks)} tracks on the disc, found {len(found)}.")
-    return _finish(drive, opts, f"{os.path.basename(cue)} written and verified: "
-                                f"{len(tracks)} tracks.")
+    def done_message(self):
+        if self.cue:
+            return (f"{os.path.basename(self.cue)} written and verified: "
+                    f"{len(self.tracks)} tracks.")
+        return f"{os.path.basename(self.image)} written and verified."
 
 
 def run_blank(drive, full, runner: Runner, report):
@@ -464,22 +758,47 @@ def run_blank(drive, full, runner: Runner, report):
             report("Erasing", progress.fraction, "")
 
     report("Erasing", None, "Waiting for the drive")
+    started = time.monotonic()
     runner.run(burn.blank_command(drive, full), on_line)
+    took = time.monotonic() - started
 
     report("Verifying", None, "Waiting for the drive to report a blank disc")
-    m = wait_for_blank_disc(drive, runner)
-    if not m.blank:
+    after = wait_for_blank_disc(drive, runner)
+    if not after.blank:
         raise VerifyFailed("Erase finished, but the disc doesn't read as blank.")
+    if full and took < shortest_full_erase(m):
+        log(f"full erase took {took:.0f} s; at least {shortest_full_erase(m):.0f} s expected")
+        return (f"Disc erased, but the drive finished a full erase in {took:.0f} seconds, "
+                "too fast to have gone over the whole disc. It most likely did a quick "
+                "erase. The disc reads as blank and can be burned; old data may still be "
+                "recoverable from it.")
     return "Disc erased."
 
 
+def shortest_full_erase(m):
+    """Seconds a full erase needs at least: every sector, at twice the
+    drive's fastest write speed for the disc."""
+    sectors = m.overall_sectors or (359_847 if m.is_cd else 2_295_104)
+    speed = (m.write_speeds[0] if m.write_speeds else 10.0) * 2
+    return sectors * media.SECTOR / (speed * m.speed_unit)
+
+
 # ---------------------------------------------------------------- verification
+
+
+def _require_written(m):
+    if m.present and m.blank:
+        raise VerifyFailed("The burner reported success, but the disc is still blank: "
+                           "nothing was written.")
+    if not m.present or m.sessions < 1:
+        raise VerifyInconclusive(UNREADABLE)
 
 
 def _read_toc_until(drive, runner, good):
     """Track lengths from the TOC, retried until good(lengths) or timeout."""
     lengths, deadline = [], time.monotonic() + SETTLE_TIMEOUT
     while True:
+        _unmount_quietly(drive)
         try:
             lengths = burn.toc_track_lengths(
                 Runner().run(burn.toc_command(drive), keep_all=True))
@@ -506,14 +825,41 @@ def check_audio_lengths(expected, found, tolerance=AUDIO_LENGTH_TOLERANCE, gap_s
                 f"but should be {want / media.CD_SECTORS_PER_SECOND:.1f} s.")
 
 
-def verify_audio(drive, tracks, runner, gap_seconds=0):
-    m = wait_for_written_disc(drive, runner)
-    if not m.present or m.blank:
-        raise VerifyFailed("The burner reported success, but the disc is still blank.")
+def verify_audio(drive, tracks, runner, gap_seconds=0, report=None):
+    _require_written(wait_for_written_disc(drive, runner, report))
     expected = [t.sectors for t in tracks]
     found = _read_toc_until(drive, runner, lambda lengths: len(lengths) == len(expected))
+    if not found:
+        raise VerifyInconclusive(UNREADABLE)
     check_audio_lengths(expected, found,
                         gap_sectors=int(round(gap_seconds * media.CD_SECTORS_PER_SECOND)))
+
+
+def verify_cue(drive, track_count, runner, report=None):
+    _require_written(wait_for_written_disc(drive, runner, report))
+    found = _read_toc_until(drive, runner, lambda lengths: len(lengths) == track_count)
+    if not found:
+        raise VerifyInconclusive(UNREADABLE)
+    if len(found) != track_count:
+        raise VerifyFailed(f"Expected {track_count} tracks on the disc, found {len(found)}.")
+
+
+def verify_data(drive, runner, report=None, sessions_before=0):
+    m = wait_for_written_disc(drive, runner, report, min_sessions=sessions_before + 1)
+    _require_written(m)
+    if m.sessions <= sessions_before:
+        raise VerifyFailed(f"The drive took the data but the disc still lists "
+                           f"{m.sessions} session(s), so the new files can't be read. "
+                           "Some drives and discs don't support adding sessions; "
+                           "burn all the files to a fresh disc instead.")
+    if report:
+        report("Verifying", None, "Comparing every file with its checksum")
+    verify_md5(drive, runner, report)
+
+
+def verify_image(drive, image, runner, report):
+    _require_written(wait_for_written_disc(drive, runner, report))
+    compare_with_disc(drive, image, os.path.getsize(image), runner, report)
 
 
 def verify_md5(drive, runner, report=None):
@@ -521,20 +867,32 @@ def verify_md5(drive, runner, report=None):
         if report and "content bytes read" in line:
             report("Verifying", None, "Read back " + line.split(":", 2)[-1].strip())
 
+    _unmount_quietly(drive)
     try:
         out = runner.run(burn.check_md5_command(drive), on_line, tail_lines=20)
     except CommandFailed as e:
-        bad = [line for line in e.tail.splitlines() if "MISMATCH" in line.upper()]
-        if bad:
-            raise VerifyFailed(f"{len(bad)} file(s) on the disc don't match what was "
-                               f"burned:\n" + "\n".join(bad[:5])) from None
-        raise VerifyFailed(f"The disc couldn't be read back ({e}).\n{e.tail}") from None
+        raise md5_error(e) from None
     check_md5_result(out)
     return out
 
 
+def md5_error(e):
+    """VerifyFailed for a failed `xorriso -check_md5_r` run."""
+    # one "MD5 MISMATCH: '/path'" line per file, then a summary
+    bad = [line for line in e.tail.splitlines() if line.startswith("MD5 MISMATCH")]
+    if bad:
+        return VerifyFailed(f"{len(bad)} file(s) on the disc don't match what was "
+                            f"burned:\n" + "\n".join(bad[:5]))
+    if "mismatch" in e.tail.lower():
+        return VerifyFailed("Files on the disc don't match what was burned.\n" + e.tail)
+    return VerifyFailed(f"The disc couldn't be read back ({e}).\n{e.tail}")
+
+
 def check_md5_result(out):
     """Only an explicit match counts; "no checksums found" is a failure."""
+    if burn.NO_ISO in out:
+        raise VerifyFailed("The disc has no file system on it: the burn didn't write "
+                           "anything readable.")
     if burn.MD5_NONE in out:
         raise VerifyFailed("The disc has no checksums to compare with, so it "
                            "couldn't be verified.")
@@ -572,7 +930,7 @@ def compare_with_disc(drive, image, size, runner, report, opener=_open_direct):
                 break
             os.close(fd)
         elif time.monotonic() >= deadline:
-            raise VerifyFailed("The disc can't be opened for reading.")
+            raise VerifyInconclusive(UNREADABLE)
         _sleep(SETTLE_INTERVAL, runner)
 
     buf = mmap.mmap(-1, READ_CHUNK)     # page aligned, as O_DIRECT requires
@@ -621,6 +979,84 @@ def _read_at(fd, buf, offset, direct, limit=None):
     except OSError as e:
         raise VerifyFailed(f"Read error on the disc at {offset / 2**20:.0f} MiB: "
                            f"{e.strerror}.") from None
+
+
+# ---------------------------------------------------------------- checking a disc
+
+
+def check_disc(drive, runner, report):
+    """Check the disc in the drive, whatever burned it.
+
+    Data discs burned by Kiln carry an MD5 for every file, so every file is
+    compared with it. Other data discs are read block by block, which shows
+    damage but not whether the right files are on them. Audio CDs can only
+    be checked for a readable table of contents.
+    """
+    release_drive(drive)
+    report("Checking", None, "Reading the disc")
+    m = media.probe(drive)
+    if not (m.present and (m.blank or m.sessions)):
+        m = wait_for_written_disc(drive, runner, report)
+    if m.present and m.blank:
+        return "The disc is blank."
+    if not m.present or not m.sessions:
+        raise VerifyInconclusive("The drive can't read this disc's table of contents. "
+                                 "Take it out, put it back in and try again; if that "
+                                 "doesn't help, the disc is unreadable in this drive.")
+
+    if not m.data_blocks:
+        lengths = _read_toc_until(drive, runner, bool)
+        if not lengths:
+            raise VerifyInconclusive("The drive can't read this disc's track list.")
+        from .audio import format_duration
+        total = sum(lengths) / media.CD_SECTORS_PER_SECOND
+        return (f"Audio CD: {len(lengths)} tracks, {format_duration(total)}. Its track list "
+                "reads fine; Kiln can't check the audio itself.")
+
+    report("Checking", None, "Comparing every file with its checksum")
+    _unmount_quietly(drive)
+    try:
+        out = runner.run(burn.check_md5_command(drive), keep_all=True)
+    except CommandFailed as e:
+        if burn.MD5_NONE not in e.tail:
+            raise md5_error(e) from None
+        out = e.tail
+    if burn.MD5_NONE in out and burn.NO_ISO not in out:
+        return _read_test(drive, m, runner, report)
+    check_md5_result(out)
+    return "Every file on the disc matches the checksum it was burned with."
+
+
+def _read_test(drive, m, runner, report):
+    total = m.data_blocks or m.readable_sectors or 0
+
+    def on_line(line):
+        n = burn.blocks_read(line)
+        if n is not None:
+            report("Checking", min(n / total, 1.0) if total else None,
+                   f"Read {n * media.SECTOR / 2**20:.0f} of "
+                   f"{total * media.SECTOR / 2**20:.0f} MiB")
+
+    report("Checking", 0.0 if total else None,
+           "The disc has no checksums, so every block is read back instead")
+    _unmount_quietly(drive)
+    out = runner.run(burn.check_media_command(drive), on_line, keep_all=True)
+    regions = burn.parse_check_media(out)
+    if not regions:
+        raise VerifyInconclusive("The disc couldn't be read back.\n" + out[-2000:])
+    bad = [(lba, n, q) for lba, n, q in regions if q.startswith("-") and "slow" not in q]
+    slow = sum(n for _lba, n, q in regions if "slow" in q)
+    if bad:
+        blocks = sum(n for _lba, n, _q in bad)
+        raise VerifyFailed(f"{blocks * media.SECTOR / 2**20:.1f} MiB of the disc can't be "
+                           f"read, starting at block {bad[0][0]:,}. Files stored there are "
+                           "damaged; copy off what still reads.")
+    good = sum(n for _lba, n, q in regions if q.startswith("+"))
+    note = (f" {slow * media.SECTOR / 2**20:.0f} MiB read only slowly, an early sign "
+            "of wear." if slow else "")
+    return (f"All {good * media.SECTOR / 2**20:.0f} MiB of data read back without errors. "
+            "The disc has no checksums, so this shows it reads, not that it holds the "
+            f"right files.{note}")
 
 
 # ---------------------------------------------------------------- disc to image

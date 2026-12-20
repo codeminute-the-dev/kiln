@@ -1,7 +1,13 @@
 """Command lines for cdrskin/xorriso and parsers for their progress output."""
 
+import collections
 import os
 import re
+import time
+
+# A bigger fifo than the 4 MiB default rides out slow sources (USB disks,
+# network shares) and busy moments without the drive running dry.
+FIFO = "16m"
 
 # ---------------------------------------------------------------- commands
 
@@ -13,7 +19,7 @@ def _speed_arg(speed):
 
 def _cdrskin_base(drive, speed, dummy):
     argv = ["cdrskin", "-v", f"dev={drive}", "gracetime=0", "blank=as_needed",
-            *_speed_arg(speed)]
+            f"fs={FIFO}", *_speed_arg(speed)]
     if dummy:
         argv.append("-dummy")
     return argv
@@ -93,7 +99,7 @@ def data_command(drive, items, label, speed=None, eject=True, append=False, dumm
     else:
         argv += ["-outdev", drive, "-blank", "as_needed"]
     argv += ["-volid", volume_label(label), "-joliet", "on", "-md5", "on",
-             "-compliance", "iso_9660_level=3"]
+             "-compliance", "iso_9660_level=3", "-fs", FIFO]
     if speed:
         argv += ["-speed", f"{speed:g}"]
     if dummy:
@@ -117,6 +123,36 @@ def check_md5_command(drive):
 
 MD5_MATCH = "checksums match"
 MD5_NONE = "Not a single file with MD5"
+NO_ISO = "No ISO 9660 image at LBA"
+
+
+def check_media_command(drive):
+    """Reads every block of the disc's data and reports what couldn't be read."""
+    return ["xorriso", "-abort_on", "NEVER", "-indev", drive, "-check_media", "--"]
+
+
+_REGION = re.compile(r"^Media region\s*:\s*(\d+)\s*,\s*(\d+)\s*,\s*([-+0])\s*(\S+)")
+
+
+def parse_check_media(text):
+    """(lba, blocks, quality) for each region `xorriso -check_media` reports.
+
+    quality is like "+ good", "0 untested" or "- unreadable"; "-" is bad.
+    """
+    regions = []
+    for line in text.splitlines():
+        m = _REGION.match(line.strip())
+        if m:
+            regions.append((int(m.group(1)), int(m.group(2)), f"{m.group(3)} {m.group(4)}"))
+    return regions
+
+
+_BLOCKS_READ = re.compile(r"UPDATE\s*:\s*(\d+)\s+blocks read")
+
+
+def blocks_read(line):
+    m = _BLOCKS_READ.search(line)
+    return int(m.group(1)) if m else None
 
 
 def toc_command(drive):
@@ -128,6 +164,7 @@ def toc_command(drive):
 _CDRSKIN_TRACK = re.compile(
     r"Track\s+(\d+):\s+(\d+)\s+of\s+(\d+)\s+MB written(?:.*?([\d.]+)x)?")
 _XORRISO_PERCENT = re.compile(r"UPDATE\s*:.*?([\d.]+)%")
+_XORRISO_SECTORS = re.compile(r"UPDATE\s*:\s*(?:Writing:\s*)?(\d+)s\s+[\d.]+%")
 _SPEED = re.compile(r"([\d.]+)x[CDB]?\b")
 
 
@@ -144,6 +181,7 @@ class CdrskinProgress:
         self.fraction = 0.0
         self.track = 0
         self.speed = None
+        self.bytes_written = None
         self.phase = "Writing"
 
     def feed(self, line):
@@ -155,6 +193,7 @@ class CdrskinProgress:
             current = self.sizes[track - 1] if track <= len(self.sizes) else 0
             part = done / size if size else 0
             self.fraction = min((before + current * part) / self.total, 1.0)
+            self.bytes_written = before + done * 2**20
             self.track = track
             if m.group(4):
                 self.speed = float(m.group(4))
@@ -178,6 +217,7 @@ class XorrisoProgress:
     def __init__(self):
         self.fraction = 0.0
         self.speed = None
+        self.bytes_written = None
         self.phase = "Writing"
 
     def feed(self, line):
@@ -198,10 +238,56 @@ class XorrisoProgress:
         m = _XORRISO_PERCENT.search(line)
         if m:
             self.fraction = min(float(m.group(1)) / 100.0, 1.0)
+        m = _XORRISO_SECTORS.search(line)
+        if m and self.phase == "Writing":
+            self.bytes_written = int(m.group(1)) * 2048
         s = _SPEED.search(line.split("buf", 1)[-1])
         if s:
             self.speed = float(s.group(1))
         return True
+
+
+class SpeedWatch:
+    """Notices a drive taking data faster than it can possibly write it.
+
+    A failing Optiarc AD-5240S took a 4.3 GB DVD-R at 86x (its limit for
+    the disc was 24x), reported success and left the disc empty. A drive's
+    buffer holds a few MiB, so it can't hide a rate like that for WINDOW
+    seconds: sustained, more than FACTOR times the fastest speed the drive
+    offers for the disc means the data isn't going onto it.
+
+    The rate is measured from the bytes written over time, so it doesn't
+    depend on which unit a tool prints its speed in.
+    """
+
+    FACTOR = 1.5
+    WINDOW = 10.0
+
+    def __init__(self, max_speed, unit, clock=None):
+        self.unit = unit
+        self.max_speed = max_speed
+        self.limit = max_speed * unit * self.FACTOR if max_speed else None
+        self.clock = clock or time.monotonic
+        self.samples = collections.deque()
+        self.peak = 0.0          # fastest sustained rate seen, in x
+        self.tripped = False
+
+    def feed(self, bytes_written):
+        """Record progress; True once the drive has been impossibly fast."""
+        if self.limit is None or bytes_written is None:
+            return self.tripped
+        now = self.clock()
+        self.samples.append((now, bytes_written))
+        # keep the newest sample that is at least WINDOW old as the base
+        while len(self.samples) > 2 and now - self.samples[1][0] >= self.WINDOW:
+            self.samples.popleft()
+        t0, b0 = self.samples[0]
+        if now - t0 >= self.WINDOW:
+            rate = (bytes_written - b0) / (now - t0)
+            self.peak = max(self.peak, rate / self.unit)
+            if rate > self.limit:
+                self.tripped = True
+        return self.tripped
 
 
 _TOC_LINE = re.compile(r"\s*track:\s*(\d+|lout)\s+lba:\s*(-?\d+)")
