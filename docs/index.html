@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kiln: a disc burner for Linux that checks its work</title>
+<meta name="description" content="Kiln burns audio CDs, data discs and disc images on Linux, then reads every disc back before it says the burn worked. Free, GTK4, GPL v3.">
+<meta property="og:title" content="Kiln 0.3.0">
+<meta property="og:description" content="A disc burner for Linux that checks its work. Audio CDs with CD-TEXT, data discs, images, and now Copy Disc.">
+<meta property="og:image" content="https://codeminute-the-dev.github.io/kiln/og.png">
+<meta property="og:url" content="https://codeminute-the-dev.github.io/kiln/">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#f6efe4">
+<link rel="icon" href="img/kiln.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="img/kiln.svg" alt="" width="34" height="34">Kiln</a>
+    <nav>
+      <a href="#why">Why</a>
+      <a href="#audio">Audio CDs</a>
+      <a href="#copy">Copy Disc</a>
+      <a href="#install" class="pill">Install</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+
+<section class="hero">
+  <div class="wrap hero-grid">
+    <div class="hero-copy">
+      <p class="eyebrow">Version 0.3.0 for Linux</p>
+      <h1>A disc burner that <span class="ember">checks its work.</span></h1>
+      <p class="lede">Kiln burns audio CDs, data discs and disc images, then reads every disc back before it
+        tells you it worked. A burn that quietly wrote nothing is reported as a failure, not a success.</p>
+      <div class="cta">
+        <a class="btn primary" href="#install">Install Kiln</a>
+        <a class="btn ghost" href="https://github.com/codeminute-the-dev/kiln">Source on GitHub</a>
+      </div>
+      <p class="fine">Free software under the GPL v3. Built with GTK 4 and libadwaita.</p>
+    </div>
+    <figure class="disc-stage">
+      <canvas id="disc" width="520" height="520" tabindex="0" role="img"
+        aria-label="A recordable CD, burned about two thirds of the way. Drag it to spin it; arrow keys work too."></canvas>
+      <figcaption>Grab it and spin it.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section id="why" class="block">
+  <div class="wrap">
+    <p class="kicker">Why Kiln exists</p>
+    <h2>Because "burn complete" was a lie.</h2>
+    <p class="intro">Kiln started after Brasero kept failing on an Optiarc drive. Its <code>wodim</code> backend
+      reported successful burns at impossible speeds while the disc stayed blank, and it kept treating a
+      burned, closed CD-RW as blank. So Kiln is built on three rules.</p>
+    <ol class="rules">
+      <li><span class="n">1</span><h3>Never trust a cached disc state.</h3>
+        <p>Every check asks the drive directly through libburn, every time.</p></li>
+      <li><span class="n">2</span><h3>Never trust "success".</h3>
+        <p>After a burn Kiln reads the disc back before ejecting it: every file against its MD5 for data
+          discs, byte for byte for images, every track's length for audio CDs.</p></li>
+      <li><span class="n">3</span><h3>Don't waste discs.</h3>
+        <p>Write-once discs get a test run with the laser off first, and a disc that only couldn't be read
+          back is reported as unchecked, with Check Again, not as ruined.</p></li>
+    </ol>
+  </div>
+</section>
+
+<section id="audio" class="block warm">
+  <div class="wrap split">
+    <div>
+      <p class="kicker">Audio CDs</p>
+      <h2>Mixtapes, the careful way.</h2>
+      <ul class="list">
+        <li>Drop in anything GStreamer plays: FLAC, MP3, Ogg, WAV, or an M3U playlist.</li>
+        <li>Album, titles and artists come from the tags and are written as <b>CD-TEXT</b>, so stereos and
+          players that read it show them. Kiln warns about characters CD-TEXT can't store.</li>
+        <li>Rename, drag into order, add a pause between tracks. A bar shows the minutes used on the real disc.</li>
+        <li><span class="new">New</span> <b>Even out volume</b> brings songs from different albums to about
+          the same loudness, without clipping.</li>
+        <li><span class="new">New</span> <b>Projects</b>: save the disc as a <code>.kiln</code> file and burn
+          the same one again next year, with your titles.</li>
+      </ul>
+    </div>
+    <figure class="shot">
+      <img src="img/audio.webp" width="998" height="678" loading="lazy" alt="Kiln's Audio CD page: album title Piano Evening, Even out volume switched on, and a track list with titles, artists and lengths. The bar at the bottom shows 33:34 of 80:00 used.">
+    </figure>
+  </div>
+</section>
+
+<section id="copy" class="block">
+  <div class="wrap">
+    <p class="kicker"><span class="new">New</span> Copy Disc</p>
+    <h2>Copy a disc with one burner.</h2>
+    <p class="intro">Data discs and audio CDs, CD-TEXT included. You only swap the disc once.</p>
+    <ol class="steps">
+      <li><b>Read</b><span>Kiln reads the original. Audio goes through cdparanoia, which corrects read errors.</span></li>
+      <li><b>Swap</b><span>It ejects the original and asks for a blank or rewritable disc.</span></li>
+      <li><b>Burn</b><span>It writes the copy, refusing a disc that looks like the original or doesn't fit.</span></li>
+      <li><b>Verify</b><span>It checks the copy like any other burn: byte for byte, or every track's length.</span></li>
+    </ol>
+    <p class="note">Burn Another Copy makes more without reading the original again.</p>
+  </div>
+</section>
+
+<section class="block warm">
+  <div class="wrap split flip">
+    <figure class="shot">
+      <img src="img/data.webp" width="998" height="678" loading="lazy" alt="Kiln's Data Disc page with a disc named BACKUP_2026 holding the folders Photos 2026, Documents and Music and a text file, 1.4 GiB in total.">
+    </figure>
+    <div>
+      <p class="kicker">Data discs and images</p>
+      <h2>Backups you can check, now and later.</h2>
+      <ul class="list">
+        <li>Files and folders as ISO 9660 with Rock Ridge and Joliet, your own disc name, files over 4 GiB.</li>
+        <li>Leave the disc open and add more sessions later, if your drive supports it.</li>
+        <li>Burn <code>.iso</code>, <code>.img</code> and BIN/CUE images, or save a data disc as an image.</li>
+        <li><b>Check Disc</b> verifies any disc later: Kiln's own discs against the MD5 of every file.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="block">
+  <div class="wrap">
+    <p class="kicker">Fewer coasters</p>
+    <h2>It notices when your drive is lying.</h2>
+    <div class="grid">
+      <div class="feat"><h3>Test run first</h3><p>CD-Rs and DVD-Rs are written with the laser off before the real burn, so problems show up while the disc is still blank.</p></div>
+      <div class="feat"><h3>Too fast to be true</h3><p>A drive taking data faster than it can write is a drive that isn't writing. Kiln catches it during the test.</p></div>
+      <div class="feat"><h3>Drive health</h3><p>Kiln warns before a write-once burn when the kernel log shows the burner dropping its connection.</p></div>
+      <div class="feat"><h3>Check Again</h3><p>When the drive can't read a fresh disc, Kiln reloads it and checks again instead of calling it ruined.</p></div>
+      <div class="feat"><h3>Plain-word errors</h3><p>Failed burns explain the common causes, with the tool output under Details.</p></div>
+      <div class="feat"><h3>No surprises</h3><p>Suspend and logout are blocked mid-burn, and a notification says when a job is done.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="install" class="block warm">
+  <div class="wrap">
+    <p class="kicker">Install</p>
+    <h2>Kiln 0.3.0</h2>
+    <div class="install">
+      <div class="stepbox">
+        <h3>1. The tools it uses</h3>
+        <p>On Ubuntu or Debian:</p>
+<pre><code>sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 \
+  gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
+  gstreamer1.0-plugins-good xorriso cdrskin cdparanoia</code></pre>
+      </div>
+      <div class="stepbox">
+        <h3>2. Kiln itself</h3>
+<pre><code>git clone https://github.com/codeminute-the-dev/kiln.git
+cd kiln
+make install</code></pre>
+        <p class="small">That installs it for your user in <code>~/.local</code>, with a menu entry.
+          Or run <code>bin/kiln</code> straight from the folder. Your user needs access to the drive, which on
+          most distros means the <code>cdrom</code> group.</p>
+      </div>
+    </div>
+    <div class="status">
+      <b>Beta, honestly.</b> Erasing, audio CDs, data discs, ISO images and saving a disc as an image are tested
+      end to end on an Optiarc AD-5240S. Copy Disc, BIN/CUE burning, the test run, automatic reload and Check Again
+      haven't been tried on a real drive yet. <a href="https://github.com/codeminute-the-dev/kiln/issues">Tell me how they go.</a>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <span class="brand small"><img src="img/kiln.svg" alt="" width="26" height="26">Kiln</span>
+    <span>Made by <b>codeminute</b>. Also: <a href="https://fast.codeminute.dev">fasT</a> and <a href="https://github.com/RawViewORG/RawView">RawView</a>.</span>
+    <span class="links">
+      <a href="https://github.com/codeminute-the-dev/kiln">GitHub</a>
+      <a href="https://github.com/codeminute-the-dev/kiln/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/codeminute-the-dev/kiln/issues">Report a problem</a>
+    </span>
+  </div>
+</footer>
+
+<script src="disc.js"></script>
+</body>
+</html>
