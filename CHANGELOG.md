@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Projects
+- **Save Project** (Ctrl+S) stores the Audio CD or Data Disc page in a `.kiln` file: the tracks in their order with the titles and artists as you edited them, album, pause and Even out volume, or the files and folders with the disc name. **Open Project** (Ctrl+Shift+O) brings it back to burn the same disc again later.
+- A project remembers where each file is relative to itself, so a project kept next to its music still opens after the folder is moved or copied to another computer. Files that are gone are listed and left out.
+- `.kiln` files open in Kiln from the file manager and the command line (`kiln mix.kiln`).
+
 ### Even out volume
 - Audio CDs have an **Even out volume** switch, for mixes of songs from different albums. Kiln measures how loud each track sounds (ReplayGain analysis) and brings every track to the loudness of the middle one, so the disc as a whole stays about as loud as its music.
 - A quiet track is only raised as far as its peaks allow, so nothing distorts, and no track is raised by more than 12 dB.

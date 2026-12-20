@@ -22,6 +22,7 @@ Kiln is built around three rules that come from that:
 - **Audio CD**: drop in any format GStreamer can decode (FLAC, MP3, Ogg, WAV, ...) or an M3U playlist. Album, titles and artists are read from tags and written as CD-TEXT, with a warning on characters CD-TEXT can't store. Tracks can be renamed, dragged into order and removed, with an optional pause between them. **Even out volume** makes songs from different albums play at about the same loudness without clipping. A capacity bar shows minutes used against the real disc.
 - **Data disc**: files and folders, ISO 9660 with Rock Ridge and Joliet, custom disc name, files over 4 GiB. Optionally leave the disc open and add more sessions later (drive support varies).
 - **Disc image**: burn `.iso`, `.img` and BIN/CUE images.
+- **Projects**: save an audio CD or data disc as a `.kiln` file and open it again later to burn the same disc, with your track titles. Projects survive their folder being moved.
 - **Copy disc**: copy a data disc or an audio CD (with its CD-TEXT) using one burner. Kiln reads the original, asks for a blank disc, burns the copy and verifies it.
 - **Save disc as image**: copy a data disc to an `.iso`, then burn it again.
 - **Erase**: quick or full, only offered for rewritable discs.
@@ -74,7 +75,7 @@ sudo make install PREFIX=/usr/local
 
 `make uninstall` with the same `PREFIX` removes it again.
 
-Files can be opened directly: `kiln *.flac` or `kiln album.m3u` starts an audio CD, `kiln image.iso` or `kiln game.cue` opens the image page.
+Files can be opened directly: `kiln *.flac` or `kiln album.m3u` starts an audio CD, `kiln image.iso` or `kiln game.cue` opens the image page, and `kiln mix.kiln` opens a saved project.
 
 | Shortcut | Action |
 | --- | --- |

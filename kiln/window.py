@@ -8,7 +8,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
-from . import APP_ID, VERSION, audio, burn, jobs, media  # noqa: E402
+from . import APP_ID, VERSION, audio, burn, jobs, media, project  # noqa: E402
 from .process import Cancelled, CommandFailed, Runner, log, log_path  # noqa: E402
 from .settings import Settings, pick_speed  # noqa: E402
 
@@ -268,6 +268,7 @@ class Page(Gtk.Box):
     def __init__(self, window):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.window = window
+        self.project_path = None
 
         self.stack = Gtk.Stack()
         self.stack.set_vexpand(True)
@@ -309,6 +310,13 @@ class Page(Gtk.Box):
         pass
 
     def burn(self):
+        pass
+
+    def project(self):
+        """This page as a project dict, or None if there is nothing to save."""
+        return None
+
+    def load_project(self, data):
         pass
 
 
@@ -419,8 +427,10 @@ class AudioPage(Page):
                      "as the others. Quiet tracks are only raised as far as they go "
                      "without distorting.",
             active=window.settings["level_volume"])
-        self.level.connect("notify::active", lambda r, _p: window.settings.__setitem__(
-            "level_volume", r.get_active()))
+        self._loading = False
+        # remembered for the next CD, unless a project set it
+        self.level.connect("notify::active", lambda r, _p: self._loading or
+                           window.settings.__setitem__("level_volume", r.get_active()))
         album.add(self.level)
 
         tracks = Adw.PreferencesGroup(title="Tracks")
@@ -510,6 +520,55 @@ class AudioPage(Page):
                     self.album_title.set_text(title)
                 if artist and not self.album_artist.get_text():
                     self.album_artist.set_text(artist)
+            self.update()
+        run_in_thread(work, done)
+
+    def clear(self):
+        for row in self.rows:
+            self.list.remove(row)
+        self.rows = []
+
+    def project(self):
+        if not self.rows:
+            return None
+        return project.audio_project(self.album_title.get_text(), self.album_artist.get_text(),
+                                     self.tracks, int(self.gap_seconds),
+                                     self.level.get_active())
+
+    def load_project(self, data):
+        self.clear()
+        self.album_title.set_text(data["album_title"])
+        self.album_artist.set_text(data["album_artist"])
+        self.gap.set_value(data["gap_seconds"])
+        self._loading = True
+        self.level.set_active(data["level_volume"])
+        self._loading = False
+        entries = data["tracks"]
+
+        def work():
+            found, skipped = [], []
+            for entry in entries:
+                try:
+                    track = audio.probe(entry["path"])
+                except Exception:
+                    skipped.append(os.path.basename(entry["path"]))
+                    continue
+                # the titles as they were edited, not as the tags have them
+                track.title, track.artist = entry["title"], entry["artist"]
+                found.append(track)
+            return found, skipped
+
+        def done(result, error):
+            if error:
+                self.window.toast(str(error))
+                return
+            found, skipped = result
+            for track in found:
+                row = TrackRow(self, track)
+                self.rows.append(row)
+                self.list.append(row)
+            if skipped:
+                self.window.toast(f"Skipped {len(skipped)} file(s) without audio")
             self.update()
         run_in_thread(work, done)
 
@@ -671,6 +730,22 @@ class DataPage(Page):
         self.rows.remove(row)
         self.list.remove(row)
         self.update()
+
+    def project(self):
+        if not self.rows:
+            return None
+        return project.data_project(self.label.get_text(), [r.path for r in self.rows],
+                                    self.open_row.get_active())
+
+    def load_project(self, data):
+        for row in self.rows:
+            self.list.remove(row)
+        self.rows = []
+        self.label.set_text(data["label"] or "Data disc")
+        self.append_row.set_active(False)
+        self.open_row.set_active(data["leave_open"])
+        self.update()
+        self.add_paths([e["path"] for e in data["items"]])
 
     def used_bytes(self):
         # ~2% for ISO 9660 / Joliet / Rock Ridge directory overhead
@@ -908,6 +983,10 @@ class KilnWindow(Adw.ApplicationWindow):
         section.append("Open Log Folder", "win.open-log")
         menu.append_section(None, section)
         section = Gio.Menu()
+        section.append("Open Project…", "win.open-project")
+        section.append("Save Project…", "win.save-project")
+        menu.append_section(None, section)
+        section = Gio.Menu()
         section.append("Preferences", "win.preferences")
         section.append("Keyboard Shortcuts", "win.shortcuts")
         section.append("About Kiln", "win.about")
@@ -992,6 +1071,8 @@ class KilnWindow(Adw.ApplicationWindow):
             "refresh": self.probe,
             "check-disc": self.check_disc,
             "copy-disc": self.copy_disc,
+            "open-project": self.choose_project,
+            "save-project": self.save_project,
             "save-image": self.save_image,
             "open-log": self.open_log,
             "preferences": lambda: PreferencesDialog(self).present(self),
@@ -1005,6 +1086,10 @@ class KilnWindow(Adw.ApplicationWindow):
 
     def open_paths(self, paths):
         """Files opened from the file manager or command line."""
+        projects = [p for p in paths if p.lower().endswith(project.EXTENSION)]
+        if projects:
+            self.open_project(projects[0])
+            return
         def is_audio(p):
             if p.lower().endswith(audio.PLAYLIST_EXTENSIONS):
                 return True
@@ -1274,6 +1359,71 @@ class KilnWindow(Adw.ApplicationWindow):
                            follow_up=("Burn This Image…", burn_it), writes=False)
         dialog.save(self, None, done)
 
+    # ---- projects
+
+    def _page_for(self, kind):
+        return self.pages[0] if kind == "audio" else self.pages[1]
+
+    def choose_project(self):
+        dialog = Gtk.FileDialog(title="Open Project")
+        f = Gtk.FileFilter(name="Kiln projects")
+        f.add_suffix(project.EXTENSION[1:])
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(f)
+        dialog.set_filters(filters)
+
+        def done(d, result):
+            try:
+                path = d.open_finish(result).get_path()
+            except GLib.Error:
+                return
+            self.open_project(path)
+        dialog.open(self, None, done)
+
+    def open_project(self, path):
+        try:
+            data, missing = project.load(path)
+        except project.ProjectError as e:
+            self.error("Can't open project", str(e))
+            return
+        page = self._page_for(data["kind"])
+        self.view_stack.set_visible_child(page)
+        page.load_project(data)
+        page.project_path = path
+        if missing:
+            shown = "\n".join(missing[:5]) + (f"\n… and {len(missing) - 5} more"
+                                              if len(missing) > 5 else "")
+            self.error("Some files are missing",
+                       f"{len(missing)} file(s) in this project weren't found and were "
+                       f"left out:\n{shown}")
+
+    def save_project(self):
+        page = self.current_page
+        data = page.project()
+        if data is None:
+            self.toast("Projects hold audio CDs and data discs; add some files first"
+                       if page in self.pages[:2] else
+                       "Projects hold audio CDs and data discs")
+            return
+        dialog = Gtk.FileDialog(title="Save Project")
+        if page.project_path:
+            dialog.set_initial_file(Gio.File.new_for_path(page.project_path))
+        else:
+            dialog.set_initial_name(project.suggested_name(data))
+
+        def done(d, result):
+            try:
+                path = d.save_finish(result).get_path()
+            except GLib.Error:
+                return
+            try:
+                page.project_path = project.save(path, data)
+            except OSError as e:
+                self.error("Can't save project", f"{path}: {e.strerror}")
+                return
+            self.toast(f"Saved {os.path.basename(page.project_path)}")
+        dialog.save(self, None, done)
+
     def open_log(self):
         Gtk.FileLauncher.new(Gio.File.new_for_path(log_path())).open_containing_folder(
             self, None, None)
@@ -1290,7 +1440,8 @@ class KilnWindow(Adw.ApplicationWindow):
         about.present(self)
 
     def show_shortcuts(self):
-        rows = [("Add files", "Ctrl+O"), ("Burn", "Ctrl+B"), ("Eject", "Ctrl+E"),
+        rows = [("Add files", "Ctrl+O"), ("Open project", "Ctrl+Shift+O"),
+                ("Save project", "Ctrl+S"), ("Burn", "Ctrl+B"), ("Eject", "Ctrl+E"),
                 ("Check disc again", "F5"), ("Preferences", "Ctrl+,"), ("Quit", "Ctrl+Q")]
         group = Adw.PreferencesGroup()
         for title, keys in rows:

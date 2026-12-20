@@ -27,6 +27,8 @@ class KilnApp(Adw.Application):
         self.add_action(quit_action)
         for action, accels in (("app.quit", ["<Control>q"]),
                                ("win.add", ["<Control>o"]),
+                               ("win.open-project", ["<Control><Shift>o"]),
+                               ("win.save-project", ["<Control>s"]),
                                ("win.burn", ["<Control>b"]),
                                ("win.eject", ["<Control>e"]),
                                ("win.refresh", ["F5"]),
