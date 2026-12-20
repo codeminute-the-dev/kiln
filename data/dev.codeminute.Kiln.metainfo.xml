@@ -34,6 +34,14 @@
     <category>DiscBurning</category>
   </categories>
   <releases>
+    <release version="0.3.0" date="2026-12-20">
+      <description>
+        <p>Copy Disc copies data discs and audio CDs with one burner. Audio CDs can even out
+        the volume of their tracks, compilations can be saved as projects and opened again,
+        and a test run before burning, disc reloads and drive health checks catch bad burns
+        before they use up a disc.</p>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-10-14">
       <description>
         <p>Kiln no longer closes the tray while you change the disc, notices discs ejected

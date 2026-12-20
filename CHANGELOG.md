@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-20)
 
 ### Projects
 - **Save Project** (Ctrl+S) stores the Audio CD or Data Disc page in a `.kiln` file: the tracks in their order with the titles and artists as you edited them, album, pause and Even out volume, or the files and folders with the disc name. **Open Project** (Ctrl+Shift+O) brings it back to burn the same disc again later.
