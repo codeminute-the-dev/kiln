@@ -76,6 +76,10 @@ class EraseFailed(Exception):
     pass
 
 
+class NoFileSystem(PreflightError):
+    """The disc has no ISO 9660 file system to save as an image."""
+
+
 class DriveFaking(TestRunFailed):
     """The drive took data faster than it can write (SpeedWatch tripped)."""
 
@@ -120,9 +124,13 @@ def _pid_alive(pid):
     return True
 
 
-def make_workdir():
-    """A temporary folder for converted audio, tagged with our pid."""
-    path = tempfile.mkdtemp(prefix="audio-", dir=_cache_dir())
+WORKDIR_PREFIXES = ("audio-", "copy-")
+
+
+def make_workdir(prefix="audio-"):
+    """A temporary folder for converted audio or a disc being copied, tagged
+    with our pid."""
+    path = tempfile.mkdtemp(prefix=prefix, dir=_cache_dir())
     with open(os.path.join(path, "pid"), "w") as f:
         f.write(str(os.getpid()))
     return path
@@ -139,7 +147,7 @@ def clean_stale_workdirs(cache=None, now=None):
     removed = []
     for name in os.listdir(cache):
         path = os.path.join(cache, name)
-        if not name.startswith("audio-") or not os.path.isdir(path):
+        if not name.startswith(WORKDIR_PREFIXES) or not os.path.isdir(path):
             continue
         try:
             with open(os.path.join(path, "pid")) as f:
@@ -436,12 +444,12 @@ def check_audio(m, tracks, gap_seconds=0):
         raise PreflightError(f"Too long for this disc ({minutes:.0f} minutes).")
 
 
-def check_space(path, needed_bytes):
+def check_space(path, needed_bytes, what="to prepare the tracks"):
     """Converted audio is about 10 MiB a minute; make sure it fits first."""
     free = shutil.disk_usage(path).free
     if needed_bytes > free:
         raise PreflightError(
-            f"Not enough free space in {path} to prepare the tracks: "
+            f"Not enough free space in {path} {what}: "
             f"{needed_bytes / 2**20:.0f} MiB needed, {free / 2**20:.0f} MiB free.")
 
 
@@ -560,6 +568,15 @@ class Job:
                             "Check the disc before you rely on it.")
         return message
 
+    def before_retry(self, drive, runner, report):
+        """Get the drive ready for Try Again."""
+        return ensure_usable_disc(drive, runner, report)
+
+    def before_copy(self, drive, runner, report):
+        """Get the drive ready for Burn Another Copy."""
+        eject(drive)
+        return wait_for_writable_disc(drive, runner, report)
+
     def burn(self, drive, opts, runner, report):
         raise NotImplementedError
 
@@ -598,6 +615,7 @@ class AudioJob(Job):
         self.gap_seconds = gap_seconds
         self.workdir = None
         self.wavs = []
+        self.cdtext = True      # False: burn without a CD-TEXT sheet
 
     def cleanup(self):
         if self.workdir:
@@ -638,7 +656,7 @@ class AudioJob(Job):
         m = erase_if_needed(drive, opts, runner, report)
         check_audio(m, self.tracks, self.gap_seconds)
         wavs = self.wavs
-        sheet = os.path.join(self.workdir, "cdtext.v07t")
+        sheet = os.path.join(self.workdir, "cdtext.v07t") if self.cdtext else None
         return _write(drive, opts, runner, report, m,
                       lambda dummy: burn.audio_command(
                           drive, wavs, sheet, opts.speed, eject=False,
@@ -1072,7 +1090,10 @@ def iso_size_from_pvd(sector16):
 
 
 def save_disc_image(drive, dest, runner, report):
-    """Copy a data disc's first session into an ISO file."""
+    """Copy a data disc's first session into an ISO file.
+
+    Returns (message, size in bytes, sessions on the disc).
+    """
     release_drive(drive)
     m = media.probe(drive)
     if not m.present or m.blank:
@@ -1086,8 +1107,10 @@ def save_disc_image(drive, dest, runner, report):
         head = _read_at(fd, buf, 0, direct, limit=32 * media.SECTOR)
         size = iso_size_from_pvd(head[16 * media.SECTOR:17 * media.SECTOR])
         if not size:
-            raise PreflightError("This disc has no ISO 9660 file system. Audio CDs "
-                                 "can't be saved as an image; use a CD ripper.")
+            raise NoFileSystem("This disc has no ISO 9660 file system. Audio CDs "
+                               "can't be saved as an image; use Copy Disc or a CD ripper.")
+        check_space(os.path.dirname(os.path.abspath(dest)), size + 16 * 2**20,
+                    "for the disc image")
         if m.sessions > 1:
             log(f"saving first session only of a {m.sessions} session disc")
         with open(tmp, "wb") as out:
@@ -1109,4 +1132,212 @@ def save_disc_image(drive, dest, runner, report):
         if os.path.exists(tmp):
             os.unlink(tmp)
     note = f" Only the first of its {m.sessions} sessions was saved." if m.sessions > 1 else ""
-    return f"Saved {os.path.basename(dest)} ({size / 2**20:.0f} MiB).{note}"
+    return f"Saved {os.path.basename(dest)} ({size / 2**20:.0f} MiB).{note}", size, m.sessions
+
+
+# ---------------------------------------------------------------- copying discs
+
+
+def same_disc(a, b):
+    """True if two probes look like the same written disc."""
+    return (a.present and b.present and not a.blank and a.kind == b.kind
+            and a.sessions == b.sessions and a.tracks == b.tracks
+            and a.data_blocks == b.data_blocks
+            and a.readable_sectors == b.readable_sectors)
+
+
+def wait_for_copy_target(drive, runner, report, source, suits):
+    """After ejecting the original: wait for a disc to copy onto.
+
+    suits(m) returns None when the disc can take the copy, or why not. A
+    rewritable disc that looks like the original is refused, so the original
+    isn't erased by mistake.
+    """
+    report("Insert a disc", None, "Take out the original and insert a blank or "
+           "rewritable disc for the copy")
+    while True:
+        if media.tray_status(drive) in (None, "disc"):
+            m = media.probe(drive)
+            if m.present:
+                if same_disc(m, source):
+                    why = "This is the disc being copied. Insert a blank or rewritable disc"
+                elif not (m.blank or m.rewritable):
+                    why = (f"This {m.kind} already has data on it; insert a blank or "
+                           "rewritable disc")
+                else:
+                    why = suits(m)
+                    if why is None:
+                        return m
+                report("Insert a disc", None, why)
+        _sleep(SETTLE_INTERVAL, runner)
+
+
+class CopyJob(Job):
+    """Copy the disc in the drive with one drive: read it into the cache,
+    eject it, burn the copy onto a blank disc and verify it.
+
+    Data discs are copied as an image of their first session and verified
+    byte for byte; audio CDs are read track by track with cdparanoia, keep
+    their CD-TEXT and are verified per track. Call cleanup() once no more
+    copies are wanted.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.workdir = None
+        self.inner = None       # the ImageJob or AudioJob that burns the copy
+        self.source = None      # probe of the original
+        self.target = None      # probe of the disc being written
+        self.size = 0           # bytes (data) or sectors (audio) to burn
+        self.notes = []
+
+    @property
+    def ruins(self):
+        """The write-once disc being written, for the cancel warning."""
+        t = self.target
+        return t.kind if t is not None and t.write_once else None
+
+    def cleanup(self):
+        if self.inner is not None and hasattr(self.inner, "wavs"):
+            self.inner.workdir = None
+            self.inner.wavs = []
+        if self.workdir:
+            shutil.rmtree(self.workdir, ignore_errors=True)
+        self.workdir = None
+        self.inner = None
+
+    def before_retry(self, drive, runner, report):
+        if self.inner is None:
+            return media.probe(drive)       # reading the original failed: read it again
+        return super().before_retry(drive, runner, report)
+
+    def before_copy(self, drive, runner, report):
+        eject(drive)
+        return wait_for_copy_target(drive, runner, report, self.source, self.suits)
+
+    def burn(self, drive, opts, runner, report):
+        if self.inner is None:
+            self.read(drive, runner, report)
+            eject(drive)
+            self.target = wait_for_copy_target(drive, runner, report, self.source,
+                                               self.suits)
+        else:
+            self.target = media.probe(drive)
+        return self.inner.burn(drive, opts, runner, report)
+
+    def suits(self, m):
+        if isinstance(self.inner, AudioJob):
+            if not m.is_cd:
+                return f"An audio CD needs a CD; this is a {m.kind}. Insert a blank CD"
+            if m.blank and m.free_sectors and self.size > m.free_sectors:
+                return "The music doesn't fit on this CD. Insert a longer one"
+            return None
+        if m.blank and m.free_bytes and self.size > m.free_bytes:
+            return (f"The copy needs {self.size / 2**20:.0f} MiB and this {m.kind} holds "
+                    f"{m.free_bytes / 2**20:.0f} MiB. Insert a bigger disc")
+        return None
+
+    def verify(self, drive, runner, report):
+        self.inner.verify(drive, runner, report)
+
+    def read(self, drive, runner, report):
+        release_drive(drive)
+        m = media.probe(drive)
+        if not m.present or m.blank:
+            raise PreflightError("Insert the disc you want to copy first.")
+        self.cleanup()
+        self.source = m
+        self.notes = []
+        self.workdir = make_workdir("copy-")
+        try:
+            if m.data_blocks:
+                try:
+                    self._read_data(drive, runner, report)
+                    return
+                except NoFileSystem:
+                    if not m.is_cd:
+                        raise
+                    # an Enhanced CD: music first, data in a later session
+            self._read_audio(drive, runner, report, m)
+        except BaseException:
+            self.cleanup()
+            raise
+
+    def _read_data(self, drive, runner, report):
+        image = os.path.join(self.workdir, "disc.iso")
+        _message, self.size, sessions = save_disc_image(drive, image, runner, report)
+        if sessions > 1:
+            self.notes.append(f"The original has {sessions} sessions; the copy holds the "
+                              "first one.")
+        self.inner = ImageJob(image)
+
+    def _read_audio(self, drive, runner, report, m):
+        from .audio import Track, make_v07t_sheet
+        report("Reading", None, "Reading the track list")
+        try:
+            out = runner.run(burn.paranoia_query_command(drive), keep_all=True)
+        except CommandFailed as e:
+            out = e.tail
+        toc = burn.parse_paranoia_toc(out)
+        if not toc:
+            raise PreflightError("This disc has neither an ISO 9660 file system nor audio "
+                                 "tracks Kiln can read, so it can't be copied.")
+        self.size = sum(length for _n, _start, length in toc)
+        check_space(self.workdir, self.size * media.CD_AUDIO_SECTOR + 50 * 2**20,
+                    "to read the CD")
+        album, artist, names = self._read_cdtext(drive, runner)
+        if m.data_blocks:
+            self.notes.append("The original also has a data session; the copy holds its "
+                              "music only.")
+
+        tracks, done = [], 0
+        for i, (number, start, length) in enumerate(toc, 1):
+            dest = os.path.join(self.workdir, f"track{i:02d}.wav")
+
+            def on_line(line, i=i, start=start, length=length, done=done):
+                sector = burn.paranoia_position(line)
+                if sector is not None:
+                    within = min(max(sector - start, 0), length)
+                    report("Reading", (done + within) / self.size,
+                           f"Track {i} of {len(toc)}")
+
+            report("Reading", done / self.size, f"Track {i} of {len(toc)}")
+            runner.run(burn.rip_command(drive, number, dest), on_line)
+            if not os.path.exists(dest):
+                raise VerifyFailed(f"cdparanoia didn't save track {number}.")
+            done += length
+            title, who = names.get(number, ("", ""))
+            tracks.append(Track(path=dest, title=title, artist=who,
+                                duration=length / media.CD_SECTORS_PER_SECOND))
+
+        job = AudioJob(tracks, album, artist)
+        job.workdir = self.workdir
+        job.wavs = [t.path for t in tracks]
+        job.cdtext = bool(album or artist or names)
+        if job.cdtext:
+            with open(os.path.join(self.workdir, "cdtext.v07t"), "wb") as f:
+                f.write(make_v07t_sheet(album, artist, tracks))
+        self.inner = job
+
+    def _read_cdtext(self, drive, runner):
+        sheet = os.path.join(self.workdir, "original.v07t")
+        try:
+            runner.run(burn.cdtext_read_command(drive, sheet))
+            with open(sheet, encoding="latin-1") as f:
+                return burn.parse_v07t(f.read())
+        except (CommandFailed, OSError):
+            return "", "", {}      # most CDs have no CD-TEXT
+        finally:
+            if os.path.exists(sheet):
+                os.unlink(sheet)
+
+    def done_message(self):
+        if isinstance(self.inner, AudioJob):
+            n = len(self.inner.tracks)
+            text = f"Audio CD copied and verified: {n} track{'s' if n != 1 else ''}"
+            if self.inner.cdtext:
+                text += " with CD-TEXT"
+            text += "."
+        else:
+            text = f"Disc copied and verified ({self.size / 2**20:.0f} MiB)."
+        return " ".join([text] + self.notes)

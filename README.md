@@ -22,6 +22,7 @@ Kiln is built around three rules that come from that:
 - **Audio CD**: drop in any format GStreamer can decode (FLAC, MP3, Ogg, WAV, ...) or an M3U playlist. Album, titles and artists are read from tags and written as CD-TEXT, with a warning on characters CD-TEXT can't store. Tracks can be renamed, dragged into order and removed, with an optional pause between them. A capacity bar shows minutes used against the real disc.
 - **Data disc**: files and folders, ISO 9660 with Rock Ridge and Joliet, custom disc name, files over 4 GiB. Optionally leave the disc open and add more sessions later (drive support varies).
 - **Disc image**: burn `.iso`, `.img` and BIN/CUE images.
+- **Copy disc**: copy a data disc or an audio CD (with its CD-TEXT) using one burner. Kiln reads the original, asks for a blank disc, burns the copy and verifies it.
 - **Save disc as image**: copy a data disc to an `.iso`, then burn it again.
 - **Erase**: quick or full, only offered for rewritable discs.
 - **Test run first**: CD-Rs and DVD-Rs are written with the laser off before the real burn, so drive and disc problems show up while the disc is still blank. On by default.
@@ -44,13 +45,14 @@ Kiln is built around three rules that come from that:
 - GTK 4 and libadwaita 1.5+ with PyGObject
 - GStreamer 1.0 with the base and good plugins (for decoding audio)
 - `xorriso` and `cdrskin` (both from the libburnia project)
+- `cdparanoia`, only for copying audio CDs
 
 On Ubuntu / Debian:
 
 ```sh
 sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 \
   gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
-  gstreamer1.0-plugins-good xorriso cdrskin
+  gstreamer1.0-plugins-good xorriso cdrskin cdparanoia
 ```
 
 Your user needs access to the drive, which on most distros means being in the `cdrom` group.
@@ -101,6 +103,7 @@ Files can be opened directly: `kiln *.flac` or `kiln album.m3u` starts an audio 
 | Reloading an unreadable disc | `CDROMEJECT` / `CDROMCLOSETRAY` ioctls |
 | Drive health | `journalctl -k`, matched to the drive's ATA port and SCSI address |
 | Save disc as image | the disc read directly, sized from its ISO 9660 descriptor |
+| Copying an audio CD | `cdparanoia -w` per track, CD-TEXT from `cdrskin cdtext_to_v07t=` |
 
 Audio is decoded with GStreamer to 44.1 kHz / 16-bit / stereo WAV before burning. CD-TEXT is written in ISO-8859-1; characters outside it become `_`.
 

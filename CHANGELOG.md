@@ -2,7 +2,17 @@
 
 ## Unreleased
 
-Fewer coasters. Every change here comes from a burn in the log that went wrong, or was reported wrong.
+### Copy Disc
+- **Copy Disc** (main menu) copies the disc in the drive with a single burner: Kiln reads it, ejects it, asks for a blank or rewritable disc and burns the copy, then verifies it like any other burn. **Burn Another Copy** makes more without reading the original again.
+- Data discs are copied through an image of their first session and the copy is compared byte for byte.
+- Audio CDs are read track by track with cdparanoia, which corrects read errors, and keep their CD-TEXT (album, titles and artists). Each track on the copy is checked for its length.
+- The original isn't erased by mistake: a rewritable disc that looks like the one being copied is refused, and so is a disc the copy doesn't fit on or a DVD for an audio CD.
+- Kiln checks that there is room in `~/.cache/kiln` for the copy before reading, and removes it when the dialog is closed (or at the next start, after a crash).
+- Save Disc as Image also checks for free space first.
+
+### Fewer coasters
+
+Every change here comes from a burn in the log that went wrong, or was reported wrong.
 
 ### Good discs are no longer reported as failed
 - Right after a burn, some drives can't read the new disc until it is taken out and put back. Two data CDs burned on 2026-11-29 were fine but failed verification this way. Kiln now waits longer between checks, and if the drive still can't read the disc after 45 seconds it opens and closes the tray itself and tries again. Drives that can't close their own tray ask for a push.

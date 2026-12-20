@@ -62,6 +62,21 @@ def cue_command(drive, cue, speed=None, eject=True, dummy=False):
     return argv
 
 
+def paranoia_query_command(drive):
+    """cdparanoia's table of the audio tracks on a CD."""
+    return ["cdparanoia", "-Q", "-d", drive]
+
+
+def rip_command(drive, track, dest):
+    """Read one audio track into a WAV file, with progress on stderr."""
+    return ["cdparanoia", "-e", "-w", "-d", drive, str(track), dest]
+
+
+def cdtext_read_command(drive, dest):
+    """Write the CD-TEXT of the CD in the drive to dest as a v07t sheet."""
+    return ["cdrskin", f"dev={drive}", f"cdtext_to_v07t={dest}"]
+
+
 def blank_command(drive, full=False):
     return ["xorriso", "-report_about", "UPDATE", "-outdev", drive,
             "-blank", "all" if full else "fast"]
@@ -322,6 +337,70 @@ def toc_track_lengths(text):
 def parse_toc_tracks(text):
     """Count tracks in `cdrskin -toc` output (the lead-out is not numbered)."""
     return len(parse_toc(text)[0])
+
+
+# ---------------------------------------------------------------- cdparanoia
+
+#   1.    16503 [03:40.03]        0 [00:00.00]    no   no  2
+_PARANOIA_TRACK = re.compile(r"^\s*(\d+)\.\s+(\d+)\s+\[[^\]]*\]\s+(\d+)\s+\[")
+# -e progress: "##: -2 [wrote] @ 19403999" (16 bit words; 1176 to a sector)
+_PARANOIA_PROGRESS = re.compile(r"^##:\s*(-?\d+)\s+\[([^\]]*)\]\s+@\s+(\d+)")
+PARANOIA_WORDS_PER_SECTOR = 1176
+
+
+def parse_paranoia_toc(text):
+    """(track number, first sector, length in sectors) of every audio track
+    in `cdparanoia -Q` output. Data tracks aren't listed."""
+    found = []
+    for line in text.splitlines():
+        m = _PARANOIA_TRACK.match(line)
+        if m:
+            found.append((int(m.group(1)), int(m.group(3)), int(m.group(2))))
+    return found
+
+
+def paranoia_position(line):
+    """Sector cdparanoia has written up to, from a "wrote" progress line."""
+    m = _PARANOIA_PROGRESS.match(line)
+    if not m or m.group(2) != "wrote":
+        return None
+    return (int(m.group(3)) + 1) // PARANOIA_WORDS_PER_SECTOR
+
+
+def parse_v07t(text):
+    """(album title, album artist, {track: (title, artist)}) from a CD-TEXT
+    input sheet. Only the first block (language) is read, and only when it
+    is ISO-8859-1 or ASCII text."""
+    album, artist, tracks = "", "", {}
+    code = "8859"
+    blocks = 0
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        key, value = " ".join(key.split()), value.strip()
+        if key == "Input Sheet Version":
+            blocks += 1
+            if blocks > 1:
+                break
+        elif key == "Text Code":
+            code = value.upper()
+        elif key == "Album Title":
+            album = value
+        elif key == "Artist Name":
+            artist = value
+        else:
+            m = re.fullmatch(r"Track (\d+) (Title|Artist)", key)
+            if m:
+                title, who = tracks.get(int(m.group(1)), ("", ""))
+                if m.group(2) == "Title":
+                    title = value
+                else:
+                    who = value
+                tracks[int(m.group(1))] = (title, who)
+    if code not in ("8859", "ASCII"):
+        return "", "", {}
+    return album, artist, tracks
 
 
 # ---------------------------------------------------------------- cue sheets

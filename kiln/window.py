@@ -221,9 +221,10 @@ class BurnDialog(Adw.Dialog):
             self._on_progress(None)
 
     def _clicked(self, _button):
+        ruins = self._ruins() if callable(self._ruins) else self._ruins
         if self._finished:
             self.close()
-        elif self._ruins and self._phase in jobs.WRITE_PHASES:
+        elif ruins and self._phase in jobs.WRITE_PHASES:
             self._confirm_cancel()
         else:
             self._cancel()
@@ -236,7 +237,8 @@ class BurnDialog(Adw.Dialog):
     def _confirm_cancel(self):
         dialog = Adw.AlertDialog(
             heading="Stop burning?",
-            body=f"A {self._ruins} can't be erased, so stopping now leaves it unusable.")
+            body=f"A {self._ruins() if callable(self._ruins) else self._ruins} can't be "
+                 "erased, so stopping now leaves it unusable.")
         dialog.add_response("keep", "Keep Burning")
         dialog.add_response("stop", "Stop Burning")
         dialog.set_response_appearance("stop", Adw.ResponseAppearance.DESTRUCTIVE)
@@ -891,6 +893,7 @@ class KilnWindow(Adw.ApplicationWindow):
                                                  policy=Adw.ViewSwitcherPolicy.WIDE))
         menu = Gio.Menu()
         section = Gio.Menu()
+        section.append("Copy Disc", "win.copy-disc")
         section.append("Check Disc", "win.check-disc")
         section.append("Save Disc as Image…", "win.save-image")
         section.append("Open Log Folder", "win.open-log")
@@ -979,6 +982,7 @@ class KilnWindow(Adw.ApplicationWindow):
             "eject": self.eject,
             "refresh": self.probe,
             "check-disc": self.check_disc,
+            "copy-disc": self.copy_disc,
             "save-image": self.save_image,
             "open-log": self.open_log,
             "preferences": lambda: PreferencesDialog(self).present(self),
@@ -1222,6 +1226,20 @@ class KilnWindow(Adw.ApplicationWindow):
         self.start_job("Checking Disc", lambda d, _o, r, rep: jobs.check_disc(d, r, rep),
                        writes=False)
 
+    def copy_disc(self):
+        """Read the disc in the drive, then burn it onto another one."""
+        if not self.drive:
+            return
+        m = self.media
+        if not m or not m.present:
+            self.error("No disc", "Insert the disc you want to copy.")
+            return
+        if m.blank:
+            self.error("Blank disc", "This disc is blank, so there is nothing to copy.")
+            return
+        job = jobs.CopyJob()
+        self.start_job("Copying Disc", job, copies=True, cleanup=job.cleanup)
+
     def save_image(self):
         if not self.drive:
             return
@@ -1243,7 +1261,7 @@ class KilnWindow(Adw.ApplicationWindow):
                 self.pages[2].add_paths([dest])
 
             self.start_job("Saving Disc Image", lambda drv, _o, r, rep:
-                           jobs.save_disc_image(drv, dest, r, rep),
+                           jobs.save_disc_image(drv, dest, r, rep)[0],
                            follow_up=("Burn This Image…", burn_it), writes=False)
         dialog.save(self, None, done)
 
@@ -1391,6 +1409,9 @@ class KilnWindow(Adw.ApplicationWindow):
         m = self.media
         writing = mode not in ("check", "read")
         ruins = m.kind if m and m.write_once and not opts.dummy and writing else None
+        if isinstance(job, jobs.CopyJob):
+            # the disc in the drive now is the original, not the one written
+            ruins = None if opts.dummy else (lambda: job.ruins)
         dialog.start(runner.cancel, ruins=ruins)
         self.busy = True
         app = self.get_application()
@@ -1405,10 +1426,9 @@ class KilnWindow(Adw.ApplicationWindow):
             if mode == "check":
                 return job.check(drive, opts, runner, report)
             if mode == "copy":
-                jobs.eject(drive)
-                jobs.wait_for_writable_disc(drive, runner, report)
+                job.before_copy(drive, runner, report)
             elif mode == "retry":
-                jobs.ensure_usable_disc(drive, runner, report)
+                job.before_retry(drive, runner, report)
             return job(drive, opts, runner, report)
 
         def rerun(next_mode, extra=None):
