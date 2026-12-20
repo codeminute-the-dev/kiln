@@ -606,13 +606,15 @@ class AudioJob(Job):
     Call cleanup() once no more copies are wanted.
     """
 
-    def __init__(self, tracks, album_title, album_artist, gap_seconds=0):
+    def __init__(self, tracks, album_title, album_artist, gap_seconds=0, level=False):
         super().__init__()
         # snapshot, so edits made while the dialog is open don't leak in
         self.tracks = [dataclasses.replace(t) for t in tracks]
         self.album_title = album_title
         self.album_artist = album_artist
         self.gap_seconds = gap_seconds
+        self.level = level      # even out the volume of the tracks
+        self.volumes = []
         self.workdir = None
         self.wavs = []
         self.cdtext = True      # False: burn without a CD-TEXT sheet
@@ -633,8 +635,9 @@ class AudioJob(Job):
         needed = sum(t.sectors for t in tracks) * media.CD_AUDIO_SECTOR + 50 * 2**20
         check_space(cache, needed)
         self.workdir = make_workdir()
+        volumes = self.measure(runner, report) if self.level else [1.0] * len(tracks)
         wavs = []
-        for i, track in enumerate(tracks, 1):
+        for i, (track, volume) in enumerate(zip(tracks, volumes), 1):
             dest = os.path.join(self.workdir, f"track{i:02d}.wav")
 
             def progress(f, i=i, track=track):
@@ -642,12 +645,30 @@ class AudioJob(Job):
                        f"Converting track {i} of {len(tracks)}: {track.title}")
 
             audio.convert_to_cd_wav(track.path, dest, progress,
-                                    is_cancelled=lambda: runner.cancelled)
+                                    is_cancelled=lambda: runner.cancelled, volume=volume)
             wavs.append(dest)
 
         with open(os.path.join(self.workdir, "cdtext.v07t"), "wb") as f:
             f.write(audio.make_v07t_sheet(self.album_title, self.album_artist, tracks))
         self.wavs = wavs
+
+    def measure(self, runner, report):
+        """Volume factor per track that evens out their loudness."""
+        from . import audio
+        tracks = self.tracks
+        measured = []
+        for i, track in enumerate(tracks, 1):
+            def progress(f, i=i, track=track):
+                report("Measuring volume", ((i - 1) + f) / len(tracks),
+                       f"Track {i} of {len(tracks)}: {track.title}")
+
+            measured.append(audio.measure_loudness(track.path, progress,
+                                                   is_cancelled=lambda: runner.cancelled))
+        self.volumes = audio.level_volumes(measured)
+        log("levelling: " + ", ".join(
+            f"{t.title or i}: {g:+.1f} dB peak {p:.2f} -> x{v:.2f}"
+            for i, (t, (g, p), v) in enumerate(zip(tracks, measured, self.volumes), 1)))
+        return self.volumes
 
     def burn(self, drive, opts, runner, report):
         check_audio(media.probe(drive), self.tracks, self.gap_seconds)

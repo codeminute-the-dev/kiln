@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Even out volume
+- Audio CDs have an **Even out volume** switch, for mixes of songs from different albums. Kiln measures how loud each track sounds (ReplayGain analysis) and brings every track to the loudness of the middle one, so the disc as a whole stays about as loud as its music.
+- A quiet track is only raised as far as its peaks allow, so nothing distorts, and no track is raised by more than 12 dB.
+- The switch is remembered, and the measured levels and the change made to each track are written to the log.
+
 ### Copy Disc
 - **Copy Disc** (main menu) copies the disc in the drive with a single burner: Kiln reads it, ejects it, asks for a blank or rewritable disc and burns the copy, then verifies it like any other burn. **Burn Another Copy** makes more without reading the original again.
 - Data discs are copied through an image of their first session and the copy is compared byte for byte.

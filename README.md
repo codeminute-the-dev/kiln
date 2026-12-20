@@ -19,7 +19,7 @@ Kiln is built around three rules that come from that:
 
 ## Features
 
-- **Audio CD**: drop in any format GStreamer can decode (FLAC, MP3, Ogg, WAV, ...) or an M3U playlist. Album, titles and artists are read from tags and written as CD-TEXT, with a warning on characters CD-TEXT can't store. Tracks can be renamed, dragged into order and removed, with an optional pause between them. A capacity bar shows minutes used against the real disc.
+- **Audio CD**: drop in any format GStreamer can decode (FLAC, MP3, Ogg, WAV, ...) or an M3U playlist. Album, titles and artists are read from tags and written as CD-TEXT, with a warning on characters CD-TEXT can't store. Tracks can be renamed, dragged into order and removed, with an optional pause between them. **Even out volume** makes songs from different albums play at about the same loudness without clipping. A capacity bar shows minutes used against the real disc.
 - **Data disc**: files and folders, ISO 9660 with Rock Ridge and Joliet, custom disc name, files over 4 GiB. Optionally leave the disc open and add more sessions later (drive support varies).
 - **Disc image**: burn `.iso`, `.img` and BIN/CUE images.
 - **Copy disc**: copy a data disc or an audio CD (with its CD-TEXT) using one burner. Kiln reads the original, asks for a blank disc, burns the copy and verifies it.
@@ -105,7 +105,7 @@ Files can be opened directly: `kiln *.flac` or `kiln album.m3u` starts an audio 
 | Save disc as image | the disc read directly, sized from its ISO 9660 descriptor |
 | Copying an audio CD | `cdparanoia -w` per track, CD-TEXT from `cdrskin cdtext_to_v07t=` |
 
-Audio is decoded with GStreamer to 44.1 kHz / 16-bit / stereo WAV before burning. CD-TEXT is written in ISO-8859-1; characters outside it become `_`.
+Audio is decoded with GStreamer to 44.1 kHz / 16-bit / stereo WAV before burning (with Even out volume, measured with `rganalysis` first and scaled with `volume`). CD-TEXT is written in ISO-8859-1; characters outside it become `_`.
 
 ## Tests
 

@@ -95,21 +95,15 @@ def read_playlist(path):
     return paths
 
 
-def convert_to_cd_wav(src, dest, on_progress=None, is_cancelled=None):
-    """Decode any GStreamer-readable file to 44.1 kHz 16-bit stereo WAV."""
-    pipeline = Gst.parse_launch(
-        "filesrc name=src ! decodebin ! audioconvert ! audioresample ! "
-        "audio/x-raw,format=S16LE,rate=44100,channels=2,layout=interleaved ! "
-        "wavenc ! filesink name=sink")
-    pipeline.get_by_name("src").set_property("location", src)
-    pipeline.get_by_name("sink").set_property("location", dest)
-
+def _run_pipeline(pipeline, src, what, on_progress=None, is_cancelled=None, on_tags=None):
     bus = pipeline.get_bus()
+    wanted = Gst.MessageType.EOS | Gst.MessageType.ERROR
+    if on_tags:
+        wanted |= Gst.MessageType.TAG
     pipeline.set_state(Gst.State.PLAYING)
     try:
         while True:
-            msg = bus.timed_pop_filtered(250 * Gst.MSECOND,
-                                         Gst.MessageType.EOS | Gst.MessageType.ERROR)
+            msg = bus.timed_pop_filtered(250 * Gst.MSECOND, wanted)
             if is_cancelled and is_cancelled():
                 from .process import Cancelled
                 raise Cancelled()
@@ -120,14 +114,92 @@ def convert_to_cd_wav(src, dest, on_progress=None, is_cancelled=None):
                     if ok_pos and ok_dur and dur > 0:
                         on_progress(min(pos / dur, 1.0))
                 continue
+            if msg.type == Gst.MessageType.TAG:
+                on_tags(msg.parse_tag())
+                continue
             if msg.type == Gst.MessageType.ERROR:
-                err, debug = msg.parse_error()
-                raise RuntimeError(f"Could not convert {os.path.basename(src)}: {err.message}")
+                err, _debug = msg.parse_error()
+                raise RuntimeError(f"Could not {what} {os.path.basename(src)}: {err.message}")
             break
     finally:
         pipeline.set_state(Gst.State.NULL)
     if on_progress:
         on_progress(1.0)
+
+
+def convert_to_cd_wav(src, dest, on_progress=None, is_cancelled=None, volume=1.0):
+    """Decode any GStreamer-readable file to 44.1 kHz 16-bit stereo WAV.
+
+    volume scales the samples (1.0 leaves them alone).
+    """
+    pipeline = Gst.parse_launch(
+        "filesrc name=src ! decodebin ! audioconvert ! volume name=volume ! "
+        "audioconvert ! audioresample ! "
+        "audio/x-raw,format=S16LE,rate=44100,channels=2,layout=interleaved ! "
+        "wavenc ! filesink name=sink")
+    pipeline.get_by_name("src").set_property("location", src)
+    pipeline.get_by_name("sink").set_property("location", dest)
+    pipeline.get_by_name("volume").set_property("volume", volume)
+    _run_pipeline(pipeline, src, "convert", on_progress, is_cancelled)
+
+
+# ---------------------------------------------------------------- volume
+
+# Loudest a levelled track may peak, a little under full scale so the
+# conversion to 16 bit can't clip
+PEAK_LIMIT = 0.98
+MAX_BOOST_DB = 12.0
+
+
+def measure_loudness(src, on_progress=None, is_cancelled=None):
+    """(ReplayGain track gain in dB, sample peak 0..1) of a file.
+
+    The gain is how much the track would have to change to sound as loud as
+    the ReplayGain reference; louder tracks get a lower gain.
+    """
+    pipeline = Gst.parse_launch(
+        "filesrc name=src ! decodebin ! audioconvert ! audioresample ! "
+        "audio/x-raw,rate=44100,channels=2 ! rganalysis name=rg forced=true ! "
+        "fakesink sync=false")
+    pipeline.get_by_name("src").set_property("location", src)
+    found = {}
+
+    def on_tags(tags):
+        ok, gain = tags.get_double(Gst.TAG_TRACK_GAIN)
+        if ok:
+            found["gain"] = gain
+        ok, peak = tags.get_double(Gst.TAG_TRACK_PEAK)
+        if ok:
+            found["peak"] = peak
+
+    _run_pipeline(pipeline, src, "measure", on_progress, is_cancelled, on_tags)
+    if "gain" not in found:
+        raise RuntimeError(f"Could not measure the volume of {os.path.basename(src)}.")
+    return found["gain"], found.get("peak", 1.0)
+
+
+def level_volumes(measured):
+    """Volume factors that make tracks sound about equally loud.
+
+    measured is a (gain dB, peak) pair per track. Every track is brought to
+    the loudness of the median track, so the disc as a whole stays about as
+    loud as its music. A track is raised only as far as its peaks allow, so
+    nothing distorts; one that can't go all the way stays a little quieter.
+    """
+    if len(measured) < 2:
+        return [1.0] * len(measured)
+    gains = sorted(g for g, _p in measured)
+    mid = len(gains) // 2
+    median = gains[mid] if len(gains) % 2 else (gains[mid - 1] + gains[mid]) / 2
+    factors = []
+    for gain, peak in measured:
+        change = min(gain - median, MAX_BOOST_DB)
+        factor = 10 ** (change / 20)
+        if factor > 1.0 and peak > 0:
+            # never raise a track past the point where its peaks clip
+            factor = min(factor, max(PEAK_LIMIT / peak, 1.0))
+        factors.append(round(factor, 4))
+    return factors
 
 
 def cdtext_lossy(text):

@@ -9,6 +9,7 @@ DEFAULTS = {
     "verify": True,
     "test_first": True,     # test run with the laser off before write-once burns
     "gap_seconds": 2,
+    "level_volume": False,  # audio CDs: even out the loudness of the tracks
 }
 
 

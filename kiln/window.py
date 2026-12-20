@@ -413,6 +413,15 @@ class AudioPage(Page):
         self.gap.set_value(window.settings["gap_seconds"])
         self.gap.connect("notify::value", lambda *_: self.update())
         album.add(self.gap)
+        self.level = Adw.SwitchRow(
+            title="Even out volume",
+            subtitle="For songs from different albums: each track is made about as loud "
+                     "as the others. Quiet tracks are only raised as far as they go "
+                     "without distorting.",
+            active=window.settings["level_volume"])
+        self.level.connect("notify::active", lambda r, _p: window.settings.__setitem__(
+            "level_volume", r.get_active()))
+        album.add(self.level)
 
         tracks = Adw.PreferencesGroup(title="Tracks")
         add_more = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add music (Ctrl+O)")
@@ -551,7 +560,7 @@ class AudioPage(Page):
             self.window.error("Can't burn yet", str(e))
             return
         job = jobs.AudioJob(tracks, self.album_title.get_text(), self.album_artist.get_text(),
-                            gap)
+                            gap, level=self.level.get_active())
         self.window.start_job("Burning Audio CD", job, copies=True, cleanup=job.cleanup)
 
 
